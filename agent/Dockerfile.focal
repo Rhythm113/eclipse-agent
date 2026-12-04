@@ -1,0 +1,58 @@
+FROM ubuntu:24.04@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852 AS json
+LABEL org.opencontainers.image.title="eclipse-agent-focal-json" \
+      org.opencontainers.image.authors="Rhythm113" \
+      org.opencontainers.image.description="Eclipse - Security Operations Center: nlohmann-json 3.11 headers for the Ubuntu 20.04 build (20.04 ships 3.7). Header only, MIT licensed."
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends nlohmann-json3-dev \
+ && rm -rf /var/lib/apt/lists/*
+
+FROM ubuntu:24.04@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852 AS bpf
+LABEL org.opencontainers.image.title="eclipse-agent-focal-bpf" \
+      org.opencontainers.image.authors="Rhythm113" \
+      org.opencontainers.image.description="Eclipse - Security Operations Center: the same CO-RE eBPF objects as in agent/Dockerfile, compiled with clang 18 (20.04 ships clang 10)."
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends clang llvm libbpf-dev \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /bpf
+COPY bpf ./
+RUN clang -O2 -g -Wall -target bpf -D__TARGET_ARCH_x86 -I/usr/include/x86_64-linux-gnu -I. -c edr.bpf.c -o edr.bpf.o \
+ && llvm-strip -g edr.bpf.o \
+ && clang -O2 -g -Wall -target bpf -D__TARGET_ARCH_x86 -I/usr/include/x86_64-linux-gnu -I. -c memforensics.bpf.c -o memforensics.bpf.o \
+ && llvm-strip -g memforensics.bpf.o
+
+FROM ubuntu:20.04@sha256:8feb4d8ca5354def3d8fce243717141ce31e2c428701f6682bd2fafe15388214 AS toolchain
+LABEL org.opencontainers.image.title="eclipse-agent-build-focal" \
+      org.opencontainers.image.authors="Rhythm113" \
+      org.opencontainers.image.description="Eclipse - Security Operations Center: agent build for Ubuntu 20.04. gcc 9 cannot build the agent's C++20, so g++-13 comes from the Ubuntu toolchain PPA and CMake from Kitware; libstdc++ and libgcc are linked statically, so the package needs only the 20.04 libc, OpenSSL 1.1, libssh, libsodium, libbpf 0.5 (focal-updates) and libelf. The 20.04 kernel headers (5.4) predate enums the libbpf 0.5 headers use, so the newer linux/bpf.h UAPI header comes from 24.04; it only declares constants and structs."
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends software-properties-common gnupg ca-certificates curl \
+ && add-apt-repository -y ppa:ubuntu-toolchain-r/test \
+ && curl -fsSL https://apt.kitware.com/keys/kitware-archive-latest.asc | gpg --dearmor -o /usr/share/keyrings/kitware-archive-keyring.gpg \
+ && echo "deb [signed-by=/usr/share/keyrings/kitware-archive-keyring.gpg] https://apt.kitware.com/ubuntu/ focal main" > /etc/apt/sources.list.d/kitware.list \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends g++-13 make cmake pkg-config libssl-dev libssh-dev libsodium-dev \
+    libbpf-dev libelf-dev zlib1g-dev \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=json /usr/include/nlohmann /usr/local/include/nlohmann
+COPY --from=json /usr/share/cmake/nlohmann_json /usr/local/share/cmake/nlohmann_json
+COPY --from=bpf /usr/include/linux/bpf.h /usr/include/linux/bpf_common.h /usr/local/include/linux/
+ENV CC=gcc-13 CXX=g++-13
+
+FROM toolchain AS build
+WORKDIR /src
+COPY CMakeLists.txt ./
+COPY packaging ./packaging
+COPY src ./src
+COPY tests ./tests
+COPY fuzz ./fuzz
+COPY bpf ./bpf
+COPY cmake ./cmake
+COPY --from=bpf /bpf/edr.bpf.o /bpf/memforensics.bpf.o /bpf-object/
+RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DECLIPSE_STATIC_CXX=ON -DECLIPSE_EDR_BPF_OBJECT=/bpf-object/edr.bpf.o \
+      -DECLIPSE_MEMF_BPF_OBJECT=/bpf-object/memforensics.bpf.o \
+ && cmake --build build -j2 \
+ && ctest --test-dir build --output-on-failure \
+ && strip build/eclipse-agent

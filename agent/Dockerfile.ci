@@ -1,0 +1,17 @@
+FROM ubuntu:24.04@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852
+LABEL org.opencontainers.image.title="eclipse-agent-ci" \
+      org.opencontainers.image.authors="Rhythm113" \
+      org.opencontainers.image.description="Eclipse - Security Operations Center: agent CI toolchain (gcc, clang 18 also for the EDR eBPF object, libbpf, libFuzzer, clang-tidy, cppcheck, valgrind, systemd-analyze). Mount the agent sources at /src and run ci/agent-ci.sh."
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends build-essential cmake ninja-build pkg-config libssl-dev \
+    nlohmann-json3-dev libssh-dev libsodium-dev ca-certificates \
+    libbpf-dev libelf-dev zlib1g-dev \
+    clang-18 llvm-18 libclang-rt-18-dev clang-tidy-18 cppcheck valgrind python3 systemd \
+ && rm -rf /var/lib/apt/lists/* \
+ && ln -s /usr/bin/clang-18 /usr/local/bin/clang \
+ && ln -s /usr/bin/clang++-18 /usr/local/bin/clang++ \
+ && ln -s /usr/bin/clang-tidy-18 /usr/local/bin/clang-tidy \
+ && ln -s /usr/bin/llvm-symbolizer-18 /usr/local/bin/llvm-symbolizer \
+ && ln -s /usr/bin/llvm-strip-18 /usr/local/bin/llvm-strip
+WORKDIR /work

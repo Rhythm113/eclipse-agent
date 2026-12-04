@@ -1,0 +1,103 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ABOUT: "Eclipse - Security Operations Center. Author: Rhythm113. Agent CI (GPL-3.0-or-later): build, unit tests and packages for Ubuntu 18.04, 20.04, 22.04, 24.04, 26.04 and 26.10, the native build (agent/build-native.sh) on Debian, Fedora, Rocky, openSUSE Leap, Arch and Alpine, and the secret scan on every push and pull request; sanitizers, clang-tidy, cppcheck, valgrind, systemd unit checks and the protocol check against eclipse-server on main."
+
+jobs:
+  build:
+    name: build and test (Ubuntu ${{ matrix.release }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ["18.04", "20.04", "22.04", "24.04", "26.04", "26.10"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: build, unit tests, package
+        env:
+          RELEASE: ${{ matrix.release }}
+        run: packaging/build-debs.sh --agent-only --version 0.0.0~ci --releases "$RELEASE" --out "$RUNNER_TEMP/debs"
+
+  native:
+    name: native build (${{ matrix.image }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["debian:trixie", "fedora:43", "rockylinux:9", "opensuse/leap:15.6", "archlinux:latest", "alpine:3.22"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: build-native.sh --deps, unit tests
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          docker run --rm -v "$PWD/agent:/src:ro" "$IMAGE" sh -c \
+            'cp -r /src /agent && rm -rf /agent/build /agent/build-native && sh /agent/build-native.sh --deps --jobs 4 --build /agent/build-native'
+
+  secrets:
+    name: secret scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: ci/secret-scan.sh .
+
+  protocol:
+    name: protocol matches eclipse-server
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: pins
+        run: |
+          . ci/pins.sh
+          echo "server_ref=$SERVER_REF" >>"$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ github.repository_owner }}/eclipse-server
+          ref: ${{ steps.pins.outputs.server_ref }}
+          token: ${{ secrets.ECLIPSE_READ_TOKEN }}
+          path: eclipse-server
+          persist-credentials: false
+      - run: ci/check-protocol.sh eclipse-server
+
+  analysis:
+    name: sanitizers and static analysis
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: CI image
+        run: docker build -q -t eclipse-agent-ci -f agent/Dockerfile.ci agent
+      - name: san, tidy, cppcheck, valgrind, units
+        run: |
+          mkdir -p "$RUNNER_TEMP/work"
+          docker run --rm -v "$PWD/agent:/src:ro" -v "$PWD/ci:/ci:ro" -v "$RUNNER_TEMP/work:/work" \
+            eclipse-agent-ci bash /ci/agent-ci.sh san tidy cppcheck valgrind units

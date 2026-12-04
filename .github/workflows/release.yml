@@ -1,0 +1,51 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  ABOUT: "Eclipse - Security Operations Center. Author: Rhythm113. Agent release (GPL-3.0-or-later): a tag vX.Y.Z builds eclipse-agent_X.Y.Z+ubuntu{18.04,20.04,22.04,24.04,26.04,26.10}_amd64.deb (or, with the universal binaries, deb, rpm, apk, pacman and tarball packages for every Linux) on a clean runner into a draft release with SHA256SUMS; after approval in the release environment SHA256SUMS is signed and the release published (ci/publish-release.sh)."
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: build the packages
+        run: ci/release-agent.sh "${GITHUB_REF_NAME#v}" "$RUNNER_TEMP/out" "$RUNNER_TEMP/notes.md"
+      - name: draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP"/out/* -R "$GITHUB_REPOSITORY" \
+            --draft --verify-tag --title "eclipse-agent $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: check, sign, publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: ci/publish-release.sh "$GITHUB_REF_NAME"

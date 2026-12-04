@@ -1,0 +1,68 @@
+[X-Eclipse]
+Project=Eclipse - Security Operations Center
+Author=Rhythm113
+About=systemd unit for eclipse-agent. Unit files only allow line comments, so this ignored X- section carries the header instead.
+Variant=hardened
+Reduced=Hosts whose systemd is too old for this unit get eclipse-agent-reduced.service instead (Phase 22b); the package's install hook picks one by `systemctl --version`.
+Sandbox=The agent runs as root and must read the whole system, so the sandbox only takes away what collection never needs: writes outside its state directory, new privileges, kernel tunables and modules, realtime and SUID tricks. The whole file system stays readable. ProtectSystem=strict makes everything read-only except StateDirectory (/var/lib/eclipse-agent: state, spool, keys, master.hash, baselines).
+Capabilities=The bounding set keeps only what collection uses: CAP_DAC_READ_SEARCH and CAP_DAC_OVERRIDE to read any file, CAP_SYS_PTRACE to open /proc/PID/exe and /proc/PID/maps of other users, CAP_SYSLOG to read /dev/kmsg, CAP_AUDIT_CONTROL and CAP_AUDIT_READ for the module audit rules and their netlink feed, CAP_SYS_RAWIO and CAP_SYS_ADMIN for smartctl ATA and NVMe pass-through, CAP_SETUID and CAP_SETGID to drop custom scripts to their own user (eclipse-script by default), CAP_KILL to end an SSH session of another user and CAP_NET_ADMIN to end a TCP connection (SOCK_DESTROY) and load the nftables block table (host actions, Phase 21). CAP_SYS_ADMIN also lets EDR load its eBPF probes; CAP_BPF and CAP_PERFMON are not listed because systemd before 240 cannot parse them and CAP_SYS_ADMIN covers both. Loading modules, raw sockets, mknod, the clock, reboot and file capabilities are gone, also for the children it starts.
+Syscalls=SystemCallFilter=@system-service refuses mount, swap, reboot, module, raw port I/O, clock, debug (ptrace) and obsolete calls with EPERM. The second SystemCallFilter line adds back bpf and perf_event_open for the EDR probes (Phase 14); set edr.enabled to false in agent.conf and remove that line to keep them refused. LimitMEMLOCK=infinity is for kernels before 5.11, which charge eBPF maps (the 4 MB ring buffer) to locked memory. MemoryDenyWriteExecute holds for the agent and its children; none of them generate code. ProtectKernelLogs stays off because the crash collector reads /dev/kmsg. PrivateDevices stays off because smartctl opens the disks.
+Shell=The emergency SSH shell starts through systemd-run as its own transient unit, outside this sandbox, so an operator gets a normal writable root shell with full capabilities. Keep emergency_ssh.systemd_run at auto or yes under systemd; with no, the shell inherits this read-only view, the capability set and the syscall filter.
+Scripts=Custom scripts from /etc/eclipse-agent/scripts.d run inside this sandbox: read-only file system except a private /tmp, no new privileges, the same syscall filter and no write+execute memory. A script running as eclipse-script has no capabilities at all.
+Actions=Host actions (Phase 21, ACTIONS.md) run inside this sandbox except two: ufw rules and package updates start through systemd-run as transient units, because both write /etc, /usr or /var. Ending a PHP session deletes its file, so the usual session folders are writable (ReadWritePaths with a leading - is skipped when the folder is missing); add a drop-in for another folder. An admin re-enters a password and 2FA code for each action, but the agent cannot check that: see HARDENING.md.
+Namespaces=RestrictNamespaces=net lets the agent enter a container's network namespace (setns) to end the TCP connections of a process that memforensics enforce acts on (Phase 23b); it cannot create or enter any other kind of namespace.
+Memory=MemoryHigh throttles and MemoryMax kills the agent and its children (apt-get simulation, smartctl, journalctl). Restart=always brings it back.
+
+[Unit]
+Description=Eclipse security agent
+Documentation=file:/usr/share/doc/eclipse-agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/eclipse-agent run --config /etc/eclipse-agent/agent.conf
+Restart=always
+RestartSec=5
+User=root
+UMask=0077
+StateDirectory=eclipse-agent
+StateDirectoryMode=0700
+ConfigurationDirectory=eclipse-agent
+ConfigurationDirectoryMode=0700
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/eclipse-agent
+ReadWritePaths=-/var/lib/php/sessions -/var/lib/php/session
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=net
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ProtectKernelLogs=no
+ProtectProc=default
+KeyringMode=private
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallFilter=bpf perf_event_open
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_SYS_PTRACE CAP_SYSLOG CAP_AUDIT_CONTROL CAP_AUDIT_READ CAP_SYS_RAWIO CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_KILL CAP_NET_ADMIN
+AmbientCapabilities=
+MemoryHigh=384M
+MemoryMax=768M
+TasksMax=256
+CPUWeight=50
+IOWeight=50
+LimitCORE=0
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target

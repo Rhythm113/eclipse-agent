@@ -1,0 +1,74 @@
+# syntax=docker/dockerfile:1
+# Eclipse - Security Operations Center
+# Author: Rhythm113
+#
+# Universal agent build (PLAN 13.5, D95-D99). Driven by
+# agent/universal/build.sh, which passes the build context agent/ and the
+# extra context "sources" (build/universal/sources: the tarballs pinned in
+# universal/pins.sh and, under tarballs/, the toolchain sources pinned in
+# universal/toolchain.sha256). Nothing here downloads anything.
+#
+#   host       Ubuntu 24.04 with the tools crosstool-NG and the libraries need
+#   ctng       crosstool-NG itself
+#   (toolchain one GCC 13 cross toolchain per TC, built outside this file by
+#              universal/build-toolchain.sh in a container of ctng and
+#              committed by build.sh as eclipse-universal-tc:TC = TC_IMAGE)
+#   deps       the static libraries, built with that toolchain into /opt/deps
+#   agent      the agent and its unit tests
+#   out        only the two binaries and the BPF object, for --output
+
+ARG TC_IMAGE=eclipse-universal-tc:x86_64-glibc
+
+FROM ubuntu:24.04@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852 AS host
+LABEL org.opencontainers.image.title="eclipse-agent-universal-host" \
+      org.opencontainers.image.authors="Rhythm113" \
+      org.opencontainers.image.description="Eclipse - Security Operations Center: build host for the universal agent toolchains."
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends build-essential autoconf automake libtool libtool-bin bison flex \
+    texinfo gawk help2man unzip xz-utils bzip2 patch rsync wget curl ca-certificates python3 file \
+    libncurses-dev cmake pkg-config perl m4 gettext autopoint clang llvm \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd -m -s /bin/bash ct
+
+FROM host AS ctng
+COPY universal/pins.sh /work/pins.sh
+RUN --mount=type=bind,from=sources,target=/sources \
+    f=crosstool-ng-$(sed -n 's/^CTNG_VERSION=//p' /work/pins.sh).tar.xz \
+ && echo "$(sed -n 's/^CTNG_SHA256=//p' /work/pins.sh)  /sources/$f" | sha256sum -c - \
+ && mkdir /tmp/ctng && tar -xJf /sources/$f -C /tmp/ctng --strip-components=1 \
+ && cd /tmp/ctng && ./configure --prefix=/opt/ctng && make -j2 && make install \
+ && cd / && rm -rf /tmp/ctng \
+ && mkdir -p /opt/x-tools /work/tc && chown ct:ct /opt/x-tools /work/tc
+ENV PATH=/opt/ctng/bin:$PATH
+
+FROM ${TC_IMAGE} AS deps
+ARG TC
+ARG JOBS=2
+USER root
+COPY universal/pins.sh universal/build-deps.sh universal/toolchain.cmake universal/toolchain.sha256 /work/deps/
+RUN --mount=type=bind,from=sources,target=/sources \
+    sh /work/deps/build-deps.sh --tc ${TC} --src /sources --prefix /opt/deps --jobs ${JOBS}
+
+FROM deps AS agent
+ARG TC
+ARG JOBS=2
+WORKDIR /src
+COPY CMakeLists.txt ./
+COPY packaging ./packaging
+COPY src ./src
+COPY tests ./tests
+COPY fuzz ./fuzz
+COPY bpf ./bpf
+COPY cmake ./cmake
+RUN case ${TC} in *-musl) full=ON ;; *) full=OFF ;; esac \
+ && cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_TOOLCHAIN_FILE=/work/deps/toolchain.cmake -DECLIPSE_UNIVERSAL_TC=${TC} \
+      -DECLIPSE_STATIC_DEPS=ON -DECLIPSE_STATIC_CXX=ON -DECLIPSE_FULL_STATIC=$full \
+ && cmake --build build -j${JOBS} \
+ && mkdir /out \
+ && cp build/eclipse-agent build/eclipse-agent-tests build/generated/edr.bpf.o build/generated/memforensics.bpf.o /out/ \
+ && /opt/x-tools/bin/*-strip /out/eclipse-agent
+
+FROM scratch AS out
+COPY --from=agent /out/ /

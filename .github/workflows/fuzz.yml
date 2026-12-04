@@ -1,0 +1,62 @@
+name: fuzz
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "libFuzzer seconds per target"
+        required: true
+        default: "600"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ABOUT: "Eclipse - Security Operations Center. Author: Rhythm113. Agent fuzzing (GPL-3.0-or-later): every libFuzzer target of agent/fuzz runs from its seed corpus, 60 s per target on each push to main, 300 s every Monday, or the time given by hand. Crashing inputs are kept 7 days as a workflow artifact; add each as a seed and fix the code."
+
+jobs:
+  libfuzzer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: CI image
+        run: docker build -q -t eclipse-agent-ci -f agent/Dockerfile.ci agent
+      - name: fuzz every target
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_SECONDS: ${{ inputs.seconds }}
+        run: |
+          case "$EVENT" in
+            workflow_dispatch) secs=$INPUT_SECONDS ;;
+            schedule) secs=300 ;;
+            *) secs=60 ;;
+          esac
+          case "$secs" in ''|*[!0-9]*) echo "seconds must be a whole number" >&2; exit 2 ;; esac
+          mkdir -p "$RUNNER_TEMP/work"
+          docker run --rm -e FUZZ_SECONDS="$secs" -e FUZZ_JOBS="$(nproc)" \
+            -v "$PWD/agent:/src:ro" -v "$PWD/ci:/ci:ro" -v "$RUNNER_TEMP/work:/work" \
+            eclipse-agent-ci bash /ci/agent-ci.sh fuzz
+      - name: keep the findings
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: agent-fuzz-findings
+          path: |
+            ${{ runner.temp }}/work/fuzz-out/*/crash-*
+            ${{ runner.temp }}/work/fuzz-out/*/leak-*
+            ${{ runner.temp }}/work/fuzz-out/*/timeout-*
+            ${{ runner.temp }}/work/fuzz-out/*/oom-*
+            ${{ runner.temp }}/work/fuzz-out/*/log.txt
+          retention-days: 7
+          if-no-files-found: ignore

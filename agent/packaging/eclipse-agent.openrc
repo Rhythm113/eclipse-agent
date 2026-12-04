@@ -1,0 +1,37 @@
+#!/sbin/openrc-run
+: <<'HEADER'
+/*
+ * Eclipse - Security Operations Center
+ * Author: Rhythm113
+ *
+ * OpenRC service for eclipse-agent (Phase 22b, D97), installed as
+ * /etc/init.d/eclipse-agent by the apk and by the tarball on hosts without
+ * systemd. supervise-daemon restarts the agent like Restart=always does
+ * under systemd. OpenRC has no sandbox like the systemd unit, so the agent
+ * runs as plain root here; HARDENING.md says so. Its output goes to syslog
+ * through logger. Enable it with: rc-update add eclipse-agent default
+ */
+HEADER
+
+name="eclipse-agent"
+description="Eclipse security agent"
+command="/usr/sbin/eclipse-agent"
+command_args="run --config /etc/eclipse-agent/agent.conf"
+command_user="root:root"
+supervisor="supervise-daemon"
+respawn_delay=5
+respawn_max=0
+umask=077
+output_logger="logger -t eclipse-agent -p daemon.info"
+error_logger="logger -t eclipse-agent -p daemon.err"
+
+depend() {
+  need net
+  use dns logger
+  after firewall
+}
+
+start_pre() {
+  checkpath --directory --mode 0700 --owner root:root /var/lib/eclipse-agent
+  checkpath --directory --mode 0700 --owner root:root /etc/eclipse-agent
+}
