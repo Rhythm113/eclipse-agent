@@ -48,13 +48,15 @@ All integers are big endian.
 | 0x10 | HELLO          | A -> S    | 0       | `{protocol, agent_version, hostname, boot_id, emergency_ssh, link_key}` |
 | 0x11 | HELLO_ACK      | S -> A    | 0       | `{status, server_version, heartbeat_sec, metrics_sec, inventory_sec, link_key}` |
 | 0x12 | HEARTBEAT      | A -> S    | 0       | `{ts}` |
-| 0x13 | HEARTBEAT_ACK  | S -> A    | 0       | `{ts}` |
+| 0x13 | HEARTBEAT_ACK  | S -> A    | 0       | `{ts, load}`, `load` 1 to 3 only when the server is busy (4.6) |
 | 0x14 | FORGET         | A -> S    | 0       | `{reason}`, in place of `HELLO` (section 4.2) |
 | 0x15 | FORGET_ACK     | S -> A    | 0       | `{agent_id, status:"removed"}` |
 | 0x20 | INVENTORY      | A -> S    | 1       | `{ts, host:{...}}` see 4.1 |
 | 0x21 | METRICS        | A -> S    | 1       | `{seq, samples:[{ts, name, value}]}` |
-| 0x22 | EVENTS         | A -> S    | 1       | `{seq, events:[{ts, category, type, severity, fields, raw}]}` |
-| 0x2F | ACK            | S -> A    | 1       | `{seq}` |
+| 0x22 | EVENTS         | A -> S    | 1       | `{seq, spooled, events:[{ts, category, type, severity, fields, raw}]}` |
+| 0x23 | BUNDLE         | A -> S    | 1       | binary: u16 BE header length, JSON header `{id, ext, size, offset}`, file bytes (4.6) |
+| 0x24 | BUNDLE_ACK     | S -> A    | 1       | `{id, ext, next_offset, have, done, error}` |
+| 0x2F | ACK            | S -> A    | 1       | `{seq, load}` |
 | 0x30 | COMMAND        | S -> A    | 0       | `{id, name, args}` see 4.8 |
 | 0x31 | COMMAND_RESULT | A -> S    | 0       | `{id, ok, error, data}` |
 | 0x40 | CHAN_OPEN      | S -> A    | 0       | `{channel, kind:"ssh"}`; the agent answers on 0 with `{channel, ok, error}` |
@@ -254,6 +256,28 @@ pid, uid, user, server, port, proto, count}`, one per unique program, name and t
 minutes) and `dns.suppressed` (severity 2, `fields {dropped, limit_per_minute}`, at most once a
 minute). See `EDR.md` section 14.2.
 
+Phase 23 adds the `memforensics` and `memf` categories (`MEMFORENSICS.md`). An `rce.intercepted`
+event announces its evidence in `fields.bundle {id, sha256, size}` (the memory bundle, `id`
+matching `^\d{13}-\d{1,10}-\d{1,7}$`) and `fields.exe {copy, sha256}` (a copy of the program).
+The agent then sends each file as `BUNDLE` frames on channel 1: an offer with `offset` 0 and no
+bytes, then chunks of at most 256 KiB at the offset the server asked for. `ext` is `emfb` (the
+bundle, at most 4 MiB) or `exe` (the program, at most 32 MiB). Each frame gets a `BUNDLE_ACK`
+with `next_offset`; `have` says the server already holds a file with that SHA-256 (nothing more
+is sent), `done` that the file is complete and checked. The server takes only files an event
+announced, with that SHA-256 and size: anything else is answered with `error` (`unknown` for a
+file no event has announced yet, which the agent offers again later; a wrong hash or size drops
+what was received). An upload cut by a reconnect goes on from `next_offset`. A file still not
+complete 30 minutes after its event is marked missing.
+
+Heavy load (Phase 23, D163): when the server is busy, `HEARTBEAT_ACK` and `ACK` carry `load`, the
+highest that applies: 1 when this agent sent more than 80 % of the frame rate of section 5 over
+10 s, 2 when a batch waited more than 1 s for an ingest slot in the last 30 s, 3 when a batch was
+refused a slot in the last 60 s. The agent holds at least that level for 60 s. `EVENTS` from the
+agent's disk spool carry `spooled: true`. The server acknowledges a batch whose events it stored
+in the last 30 minutes (the first 8 bytes of the SHA-256 of its `events` array, the last 1024
+batches of each agent) without storing it again, so a batch resent after the 30 s ack timeout or
+from the spool is not counted twice.
+
 ### 4.7 Emergency SSH channels (Phase 6)
 
 1. The server picks a free channel number N (2 and up) and sends `CHAN_OPEN {channel:N, kind:"ssh"}`
@@ -284,7 +308,7 @@ they were created (D93), so an action that arrives late cannot end the wrong ses
 The commands are `master.set`, `edr.set` (Phase 14), `dns.set` (Phase 16) and, from Phase 20,
 `cmd.set`, `syslog.set`, `db.set` and `db.discover`, described in that order below, followed by
 the Phase 21 host actions `host.list`, `ssh.kill`, `tcp.kill`, `net.block`, `net.unblock`,
-`php.kill` and `pkg.update`.
+`php.kill` and `pkg.update`, and the Phase 23 commands `memf.set` and `load.set` at the end.
 
 `master.set` takes `args {hash, sign_key, proof}`:
 
@@ -430,6 +454,19 @@ dnf, yum, zypper, apk) was found`, `Alpine publishes no security metadata; choos
 package`, `cannot create the update folder: ...`, `systemd-run failed: ...`, `cannot start the
 update: ...`.
 
+`memf.set` (Phase 23) takes `args {mode, egress}`, at least one: `mode` is `off`, `shadow`,
+`enforce` or `config` (drop the override, back to agent.conf); `egress` is a list of allowlist
+lines `SERVICE DEST[/LEN] [PORT,...]` (at most 256 lines of 300 characters and 8 ports a line) or
+`"config"`. The agent keeps the override in its state directory across restarts, answers with
+the mode now in force and reports the change as a `memf.mode` event. The server sends it from
+`PUT /api/agents/{id}/memf` and `eclipse memf`. An agent without memory forensics answers
+`memory forensics is unavailable`.
+
+`load.set` (Phase 23) takes `args {level, for, reason, by}`: `level` 1, 2, 3 or `"auto"` (drop the
+manual level), `for` seconds (default 3600, at most 86400), `reason` at most 200 characters and
+`by` the user or `cli`. The manual level lasts until `for` runs out or `auto` is sent; each
+change is a `load.set` event and the state is the `load` section of the inventory.
+
 ## 5. Limits
 
 - Max payload 1 MiB, max 500 samples per METRICS frame, max 200 events per EVENTS frame.
@@ -438,6 +475,8 @@ update: ...`.
 - DNS: one `dns.query` per program, name and type per 10 minutes, at most 600 a minute and 4096
   tracked keys; the rest is counted in `dns.suppressed` (`EDR.md` section 14.4).
 - Server drops a connection that sends more than 50 frames per second sustained over 10 seconds.
+- Forensic uploads: `BUNDLE` chunks at most 256 KiB; a memory bundle at most 4 MiB and a program
+  copy at most 32 MiB, finished within 30 minutes of the event that announced it.
 - Enrollment connections time out after 15 seconds; agent connections after 3 x `heartbeat_sec` of silence.
 - `CHAN_DATA` payload at most 64 KiB. The agent closes a channel whose unread input passes 4 MiB.
 - Emergency SSH: channels 2 to 65535, at most `max_sessions` (default 4, up to 32) at once; the SSH

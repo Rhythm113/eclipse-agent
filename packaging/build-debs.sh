@@ -24,10 +24,17 @@
  * runs in an ubuntu:24.04 container, so the host needs only Docker. The
  * server binary is static (Go) and is taken as built.
  *
+ * The server package also carries the YARA-X scanner yr (PLAN 14.7, D214)
+ * in /usr/lib/eclipse/yr, pinned to one release and checked by SHA-256,
+ * with the starter rules (server/packaging/yara) in /usr/share/eclipse/yara
+ * and the helper units eclipse-yara.socket and eclipse-yara@.service. The
+ * release tarball is fetched once into the yr cache, or taken from
+ * --yr-tgz; a tarball or binary with another hash stops the build.
+ *
  * usage: packaging/build-debs.sh [--version V] [--server-bin PATH]
  *                                [--out DIR] [--releases "18.04 20.04 ..."]
  *                                [--agent-only|--server-only]
- *                                [--agent-version V]
+ *                                [--agent-version V] [--yr-tgz PATH]
  *
  *   --version     package version (default 0.1.3)
  *   --server-bin  linux/amd64 server binary (default build/eclipse)
@@ -35,6 +42,8 @@
  *   --releases    Ubuntu releases to build the agent for
  *   --agent-version  version of the agent packages the server package
  *                 bundles (default: --version)
+ *   --yr-tgz      the YARA-X release tarball (default: fetched into
+ *                 $YR_CACHE, or OUT/yr-cache)
  *
  * --server-only bundles the agent packages of the agent version already in
  * the output directory (a server release puts the agent release there).
@@ -56,12 +65,18 @@ DO_SERVER=yes
 INNER=no
 ALL_RELEASES="18.04 20.04 22.04 24.04 26.04 26.10"
 RELEASES=$ALL_RELEASES
+YR_TGZ=
+YR_VERSION=v1.23.0
+YR_URL=https://github.com/VirusTotal/yara-x/releases/download/$YR_VERSION/yara-x-$YR_VERSION-x86_64-unknown-linux-gnu.tar.gz
+YR_TGZ_SHA=da0c17f23fc743dcd44ad6d3135c906a4c0d197685b661c4cdc923c2f8967a64
+YR_SHA=b1b045bc346c60d5389f78b5fd2037027e1f24268169bbc3abf20e655cec7c45
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --version) VERSION=$2; shift 2 ;;
     --releases) RELEASES=$2; shift 2 ;;
     --agent-version) AGENT_VERSION=$2; shift 2 ;;
+    --yr-tgz) YR_TGZ=$2; shift 2 ;;
     --server-bin) SERVER_BIN=$2; shift 2 ;;
     --out) OUT=$2; shift 2 ;;
     --agent-only) DO_SERVER=no; shift ;;
@@ -215,6 +230,46 @@ Copyright: 2026 Rhythm113
 License: proprietary
 Comment: Eclipse - Security Operations Center
 
+EOF
+  if [ "$name" = eclipse ]; then
+    cat >>"$dir/usr/share/doc/$name/copyright" <<EOF
+Files: usr/lib/eclipse/yr
+Copyright: 2024 The YARA-X Authors
+Comment: YARA-X $YR_VERSION, https://github.com/VirusTotal/yara-x, taken
+ as released (SHA-256 $YR_SHA). The Rust crates
+ built into it carry their own permissive licenses (MIT, Apache-2.0 and
+ similar), listed in the YARA-X source.
+License: BSD-3-Clause
+ Redistribution and use in source and binary forms, with or without
+ modification, are permitted provided that the following conditions are
+ met:
+ .
+ 1. Redistributions of source code must retain the above copyright notice,
+ this list of conditions and the following disclaimer.
+ .
+ 2. Redistributions in binary form must reproduce the above copyright
+ notice, this list of conditions and the following disclaimer in the
+ documentation and/or other materials provided with the distribution.
+ .
+ 3. Neither the name of the copyright holder nor the names of its
+ contributors may be used to endorse or promote products derived from
+ this software without specific prior written permission.
+ .
+ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
+ IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+ THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR
+ CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+ EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+ PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+ PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+ LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+ NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+EOF
+  fi
+  cat >>"$dir/usr/share/doc/$name/copyright" <<EOF
 License: proprietary
  All rights reserved. No permission is granted to use, copy, modify or
  distribute this software except under a written agreement with the
@@ -320,6 +375,17 @@ build_server_deb() {
   install -m 0644 "$repo/server/packaging/eclipse-update.service" "$pkg/usr/lib/systemd/system/eclipse-update.service"
   install -m 0644 "$repo/server/packaging/eclipse-network.path" "$pkg/usr/lib/systemd/system/eclipse-network.path"
   install -m 0644 "$repo/server/packaging/eclipse-network.service" "$pkg/usr/lib/systemd/system/eclipse-network.service"
+  : <<'NOTE'
+/* The YARA scanner (PLAN 14.7, D214): yr runs only in eclipse-yara@.service,
+   never under the server, whose MemoryDenyWriteExecute its JIT cannot run
+   under. The outer part checked the hashes; check the binary again here. */
+NOTE
+  echo "$YR_SHA  /in/stage/yr" | sha256sum -c --quiet - || die "yr does not match its pinned SHA-256"
+  install -m 0755 /in/stage/yr "$pkg/usr/lib/eclipse/yr"
+  install -m 0644 "$repo/server/packaging/eclipse-yara.socket" "$pkg/usr/lib/systemd/system/eclipse-yara.socket"
+  install -m 0644 "$repo/server/packaging/eclipse-yara@.service" "$pkg/usr/lib/systemd/system/eclipse-yara@.service"
+  install -d -m 0755 "$pkg/usr/share/eclipse/yara"
+  install -m 0644 "$repo"/server/packaging/yara/*.yar "$pkg/usr/share/eclipse/yara/"
   install -m 0640 "$repo/server/packaging/server.conf" "$pkg/etc/eclipse/server.conf"
   install -d -m 0755 "$pkg/usr/share/eclipse/agent-packages"
   local rel name have=0 bundled=""
@@ -416,6 +482,11 @@ NOTE
       systemctl enable eclipse-network.service >/dev/null 2>&1 || true
       systemctl enable --now eclipse-network.path >/dev/null 2>&1 || echo "eclipse: the network watch did not start, see: systemctl status eclipse-network.path"
       : <<'NOTE'
+/* The YARA helper (D214): the socket starts one scan per connection, so an
+   upgrade needs no restart; each scan runs the new binary. */
+NOTE
+      systemctl enable --now eclipse-yara.socket >/dev/null 2>&1 || echo "eclipse: the YARA helper socket did not start, see: systemctl status eclipse-yara.socket"
+      : <<'NOTE'
 /* With a terminal, systemctl asks for the admin password there. Without
    one (apt in a script) nobody would answer: the server makes a random one. */
 NOTE
@@ -431,7 +502,7 @@ NOTE
    enable only writes the unit links; first boot finishes the setup. */
 NOTE
       systemctl enable postgresql.service eclipse-firstboot.service eclipse.service eclipse-guard.service eclipse-update.path \
-        eclipse-network.path eclipse-network.service >/dev/null 2>&1 \
+        eclipse-network.path eclipse-network.service eclipse-yara.socket >/dev/null 2>&1 \
         || echo "eclipse: could not enable the services"
       echo "eclipse installed; setup runs on the next boot (eclipse-firstboot.service)"
     else
@@ -445,7 +516,7 @@ EOF
   write_script "$pkg/DEBIAN/prerm" "eclipse prerm: stop the services on removal and delete the flood guard's table." <<'EOF'
 if [ "$1" = remove ]; then
   if [ -d /run/systemd/system ]; then
-    systemctl disable --now eclipse-update.path eclipse-network.path eclipse.service eclipse-firstboot.service eclipse-guard.service >/dev/null 2>&1 || true
+    systemctl disable --now eclipse-update.path eclipse-network.path eclipse.service eclipse-firstboot.service eclipse-guard.service eclipse-yara.socket >/dev/null 2>&1 || true
     : <<'NOTE'
 /* Stopping the network helper rolls back a change that still waits. */
 NOTE
@@ -536,6 +607,23 @@ if [ "$DO_SERVER" = yes ]; then
   [ -f "$SERVER_BIN" ] || die "server binary not found: $SERVER_BIN (build it with GOOS=linux GOARCH=amd64)"
   head -c 4 "$SERVER_BIN" | grep -q 'ELF' || die "$SERVER_BIN is not a Linux ELF binary"
   cp "$SERVER_BIN" "$stage/server"
+  if [ -z "$YR_TGZ" ]; then
+    yr_cache=${YR_CACHE:-$OUT/yr-cache}
+    mkdir -p "$yr_cache"
+    YR_TGZ=$yr_cache/yara-x-$YR_VERSION-x86_64-unknown-linux-gnu.tar.gz
+    if [ ! -f "$YR_TGZ" ]; then
+      log "fetching YARA-X $YR_VERSION"
+      curl -fsSL --proto '=https' -o "$YR_TGZ.part" "$YR_URL" || die "could not fetch $YR_URL"
+      mv "$YR_TGZ.part" "$YR_TGZ"
+    fi
+  fi
+  [ -f "$YR_TGZ" ] || die "YARA-X tarball not found: $YR_TGZ"
+  echo "$YR_TGZ_SHA  $YR_TGZ" | sha256sum -c --quiet - || die "$YR_TGZ does not match the pinned SHA-256 of YARA-X $YR_VERSION"
+  mkdir "$stage/yx"
+  tar -xzf - -C "$stage/yx" yr <"$YR_TGZ" || die "no yr in $YR_TGZ"
+  echo "$YR_SHA  $stage/yx/yr" | sha256sum -c --quiet - || die "yr in $YR_TGZ does not match its pinned SHA-256"
+  mv "$stage/yx/yr" "$stage/yr"
+  rmdir "$stage/yx"
 fi
 
 flags=()
