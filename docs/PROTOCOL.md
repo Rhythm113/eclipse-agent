@@ -148,6 +148,18 @@ hash stored before signed rotation; such a master can only be changed on the hos
 `os_codename` (Phase 7) is `VERSION_CODENAME` or `UBUNTU_CODENAME` from `/etc/os-release`. The
 server uses it to pick the Ubuntu CVE feed for the host.
 
+The universal agent (Phase 22) adds what it reads about the system:
+
+- `os_id` is the os-release `ID`. `os_version_id` and `os_like` are `VERSION_ID` and `ID_LIKE`,
+  sent only when set.
+- `os_family` is `debian`, `rhel`, `fedora`, `amazon`, `suse`, `alpine`, `arch` or `other`,
+  worked out from `ID` and `ID_LIKE`.
+- `libc` is `musl` or `glibc VERSION`. It is left out when it cannot be told.
+- `init` is `systemd`, `openrc` or `none`.
+- `pkg_db` is `dpkg`, `rpm`, `apk` or `pacman`, or empty when none is found.
+
+`mode` is the top-level web `mode` from `agent.conf` (`none` when off).
+
 ### 4.4 Inventory sections (Phase 1 and later)
 
 The collectors add these optional keys to the host object. A missing key means the collector is off
@@ -162,7 +174,7 @@ mount appears, usage moves by a whole percent, a module loads, a session opens),
 | `updates`        | `checked_at`, `last_apt_update`, `last_change: {ts, action, count, commandline}`, `pending`, `security`, `packages: [{name, from, to, security}]` (first 200), `reboot_required`, `reboot_packages`, `manager` (`apt`, `dnf`, `yum`, `zypper`, `apk` or empty), `security_known` (false for apk, which has no security metadata; `security` is then 0), `error` |
 | `kernel_modules` | `count`, `tainted`, `taint_flags` (letters), `audit` (`active` or the reason it is off), `modules: [{name, size, instances, used_by, state, flags}]` |
 | `logins`         | `source` (`journal`, `auth.log` or `none`), `sessions: [{user, line, host, since}]`, `recent: [{ts, user, line, host}]` (last 20 from wtmp) |
-| `network`        | `interfaces: [{name, slug, mac, mtu, state}]`, `spike: {z, consecutive, warmup}` |
+| `network`        | `interfaces: [{name, slug, mac, mtu, state}]`, `spike: {z, consecutive, warmup}`, `active_spikes: [{iface, metric}]` (`iface` is `all` for the host total), `tcp_source` (`sock_diag`, or `proc` when netlink failed and the agent reads `/proc/net/tcp*`) |
 
 Phase 4 adds two sections on hosts with a web `mode` (see `INSTALL.md` section 3.1):
 
@@ -234,6 +246,22 @@ Phase 16 adds the DNS query logging state (see `EDR.md` section 14.3), sent by e
 | `dns`            | `enabled`, `available`, `active`, `probes: [{name, attached, error}]`, `sent`, `suppressed`, `tracked`, `unparsed`, `error` (only when not available) |
 
 `dns` is re-sent when `enabled`, `available` or `active` changes.
+
+Phase 11 adds the custom scripts state (`COLLECTORS.md`, scripts):
+
+| Key              | Contents |
+|------------------|----------|
+| `scripts`        | `dir`, `present`, `ok`, `refused` (counts), `problem` (only when the folder cannot be used), `scripts: [{name, file, status, reason, user, interval_sec, timeout_sec, description, sha256, running, last_run, duration_ms, exit_code, result, events, metrics, errors, last_error}]`. `status` is `ok`, `refused`, `disabled` or `ignored`; an ignored file has only `name`, `file`, `status` and `reason`. The run fields appear after the first run. |
+
+Phase 23 adds the memory forensics and load states (`MEMFORENSICS.md`):
+
+| Key              | Contents |
+|------------------|----------|
+| `memforensics`   | `mode` (the mode in force: `off`, `shadow` or `enforce`), `configured_mode` (agent.conf), `control` (the `memf.set` override, as in its answer), `tier` (`A`, `B`, `C`, or null when off), `load_shadow` and `load_reason` (enforce held back as shadow under load), `enforce: {block_ttl_sec}` (in enforce only). With eBPF: `flavour`, `creds`, `find_vma`, `fallback`, `hooks: [{name, attached, error, via}]`, `egress: {loaded, with_pid, attached, services, error, config_error}`. At tier C instead: `reason`, `audit`, `audit_rules`, `audit_rules_error`, `scan_interval_sec`. Then `web_users`, `protected` (count), `unclean_stop`, `kernel: {unprivileged_bpf_disabled}` and `counts` (27 counters since start, such as `hits`, `intercepted`, `frozen`, `killed`, `blocked`, `egress_denied`, `drops`) |
+| `load`           | `level` (0 to 3), `reason`, `auto` (automatic levels on), `auto_level`, `manual` (the `load.set` level and when it ends), `windows`, `memf_shadow`, `under_load`, `measures` (the last value of each measure), `ts`, and `last_shed` after the first shed |
+
+`memforensics` is re-sent when anything but the counters changes, `load` when the level or the
+shadow state changes.
 
 `health` is `passed`, `failed` or `unknown`. Times are Unix milliseconds. `slug` is the token the
 metric names below use for that mount, disk or interface: lower case `[a-z0-9_]`, `/` becomes `root`.
@@ -366,8 +394,9 @@ monitoring (`COMMANDS.md`):
   10000.
 - The agent keeps the merged settings in `state_dir/commands.json` (mode 0600), which wins over
   `collectors.commands` in `agent.conf`. `data` on success is `{enabled, scope, max_per_minute}`.
-- Errors: `command monitoring is unavailable`, a setting that is out of range, and
-  `cannot save the settings: ...`.
+- Errors: `command monitoring is unavailable`, `arguments must be an object`, `enabled must be
+  true or false`, `scope must be all or root`, `max_per_minute must be 10 to 10000`, `unknown
+  setting NAME` and `cannot save the settings: ...`. Nothing is stored when any key is wrong.
 
 `syslog.set` takes `args {enabled, min_priority, facilities, programs, ignore_programs,
 max_per_minute}`, every key optional, and changes syslog forwarding (`SYSLOG.md`):
@@ -454,13 +483,31 @@ dnf, yum, zypper, apk) was found`, `Alpine publishes no security metadata; choos
 package`, `cannot create the update folder: ...`, `systemd-run failed: ...`, `cannot start the
 update: ...`.
 
-`memf.set` (Phase 23) takes `args {mode, egress}`, at least one: `mode` is `off`, `shadow`,
-`enforce` or `config` (drop the override, back to agent.conf); `egress` is a list of allowlist
-lines `SERVICE DEST[/LEN] [PORT,...]` (at most 256 lines of 300 characters and 8 ports a line) or
-`"config"`. The agent keeps the override in its state directory across restarts, answers with
-the mode now in force and reports the change as a `memf.mode` event. The server sends it from
-`PUT /api/agents/{id}/memf` and `eclipse memf`. An agent without memory forensics answers
-`memory forensics is unavailable`.
+`memf.set` (Phase 23) takes `args {mode, egress}` and sets the server's override of the memory
+forensics settings in `agent.conf`. The server sends it from `PUT /api/agents/{id}/memf` and
+`eclipse memf`.
+
+- `mode` is `off`, `shadow`, `enforce` or `config` (drop the override, back to `agent.conf`).
+- `egress` is a list of allowlist lines `SERVICE DEST[/LEN] [PORT,...]` (at most 256 lines of 300
+  characters, at most 8 ports a line, ports 1 to 65535) or `"config"`.
+- Both keys are optional. A key left out keeps its stored value, so `{}` changes nothing but the
+  time stamp.
+- The whole request is checked before anything changes. The override is kept in
+  `state_dir/memf-control.json` (mode 0600) across restarts.
+- `data` on success is what is stored, not the mode in force: `{mode, egress, changed}`, where
+  `mode` and `egress` are the override or `"config"` and `changed` is when it was stored (Unix
+  ms). The mode in force, which load shedding can hold at shadow, is `mode` in the
+  `memforensics` inventory section.
+- No event is raised for the change itself. The collector applies it on its next run, logs it,
+  and re-sends its inventory section. A `memf.mode` event is raised only when load shedding
+  holds enforce at shadow or lets it go.
+
+Errors: `memory forensics is unavailable`, `arguments must be an object`, `mode must be off,
+shadow, enforce or config`, `egress must be a list of lines or "config"`, `egress lines must be
+strings`, `at most 256 egress lines`, `egress line longer than 300 characters`, `egress line must
+be SERVICE DEST[/LEN] [PORT,PORT]: LINE`, `bad service name in egress line: LINE`, `bad
+destination in egress line: LINE`, `bad port in egress line: LINE`, `ports must be 1 to 65535, at
+most 8: LINE` and `cannot store memf-control.json: ...`.
 
 `load.set` (Phase 23) takes `args {level, for, reason, by}`: `level` 1, 2, 3 or `"auto"` (drop the
 manual level), `for` seconds (default 3600, at most 86400), `reason` at most 200 characters and
