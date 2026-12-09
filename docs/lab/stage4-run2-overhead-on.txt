@@ -1,0 +1,36 @@
+=== wrk http://127.0.0.1:8080/static/big.html (20s, c=200, t=4) ===
+Running 20s test @ http://127.0.0.1:8080/static/big.html
+  4 threads and 200 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency     4.85ms    2.53ms  29.12ms   68.45%
+    Req/Sec     7.56k   837.29    11.80k    72.39%
+  Latency Distribution
+     50%    4.70ms
+     75%    6.42ms
+     90%    8.11ms
+     99%   11.59ms
+  602872 requests in 20.07s, 36.94GB read
+Requests/sec:  30033.98
+Transfer/sec:      1.84GB
+
+=== wrk http://127.0.0.1:8080/jit.php (20s, c=200, t=4) ===
+Running 20s test @ http://127.0.0.1:8080/jit.php
+  4 threads and 200 connections
+  Thread Stats   Avg      Stdev     Max   +/- Stdev
+    Latency   727.53ms   79.08ms 807.20ms   96.89%
+    Req/Sec    83.71     72.61   297.00     66.27%
+  Latency Distribution
+     50%  737.73ms
+     75%  749.75ms
+     90%  763.54ms
+     99%  791.41ms
+  5404 requests in 20.08s, 1.13MB read
+Requests/sec:    269.12
+Transfer/sec:     57.82KB
+
+=== agent CPU (/proc/self not applicable; use pidstat) ===
+agent pid 8641
+utime+stime ticks: 960
+=== memforensics inventory (ring drops, tier) ===
+(query via server: agent inventory)
+DONE
