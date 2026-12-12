@@ -98,4 +98,10 @@ bool lsm_list_has_bpf(std::string_view list) {
   return false;
 }
 
+LinkCheck link_check(bool link_ok, unsigned long long attached, unsigned long long now) {
+  if (now == 0) return LinkCheck::Gone;
+  if (attached != 0 && now != attached) return LinkCheck::Replaced;
+  return link_ok ? LinkCheck::Ok : LinkCheck::Tamper;
+}
+
 }

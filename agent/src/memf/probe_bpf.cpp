@@ -249,6 +249,12 @@ std::string attach_error(const bpf_link* link) {
   return e;
 }
 
+/* The id of the cgroup at path (the inode of its folder), 0 when gone. */
+std::uint64_t cgroup_id(const std::string& path) {
+  struct stat st {};
+  return ::stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode) ? static_cast<std::uint64_t>(st.st_ino) : 0;
+}
+
 bool read_file(const char* path, std::string& out) {
   std::ifstream in(path, std::ios::binary);
   if (!in) return false;
@@ -627,6 +633,7 @@ class BpfProbe final : public Probe {
     for (auto it = eg_links_.begin(); it != eg_links_.end();) {
       if (!want.count(it->first)) {
         for (auto* l : it->second) bpf_link__destroy(l);
+        eg_cgids_.erase(it->first);
         it = eg_links_.erase(it);
       } else {
         ++it;
@@ -666,10 +673,20 @@ class BpfProbe final : public Probe {
             (i < eg_prog_ids_.size() && li.prog_id != eg_prog_ids_[i]))
           bad = true;
       }
-      if (!bad) continue;
-      out.push_back("egress " + kv.first);
+      /* D310: a cgroup the kernel removed detaches its links itself;
+         only the same live cgroup losing its link is tampering. */
+      const auto it = eg_cgids_.find(kv.first);
+      const LinkCheck verdict = link_check(!bad, it == eg_cgids_.end() ? 0 : it->second, cgroup_id(kv.first));
+      if (verdict == LinkCheck::Ok) continue;
       for (auto* l : kv.second) bpf_link__destroy(l);
       kv.second.clear();
+      if (verdict == LinkCheck::Gone) {
+        log::info("memf: egress cgroup ", kv.first, " is gone; its links are dropped");
+        eg_cgids_.erase(kv.first);
+        continue;
+      }
+      if (verdict == LinkCheck::Tamper) out.push_back("egress " + kv.first);
+      if (verdict == LinkCheck::Replaced) log::info("memf: egress cgroup ", kv.first, " was made again; attaching to it");
       std::string e;
       if (!attach_links(kv.first, kv.second, e)) log::warn("memf: cannot attach egress again to ", kv.first, ": ", e);
     }
@@ -866,6 +883,9 @@ class BpfProbe final : public Probe {
       err = std::string("cannot open the cgroup: ") + std::strerror(errno);
       return false;
     }
+    /* The cgroup id is the inode of its folder (cgroup v2). */
+    struct stat cst {};
+    eg_cgids_[path] = ::fstat(cfd, &cst) == 0 ? static_cast<std::uint64_t>(cst.st_ino) : 0;
     for (auto* prog : eg_progs_) {
       errno = 0;
       bpf_link* l = bpf_program__attach_cgroup(prog, cfd);
@@ -894,6 +914,7 @@ class BpfProbe final : public Probe {
     for (auto& kv : eg_links_)
       for (auto* l : kv.second) bpf_link__destroy(l);
     eg_links_.clear();
+    eg_cgids_.clear();
     eg_progs_.clear();
     eg_prog_ids_.clear();
     if (eg_obj_) bpf_object__close(eg_obj_);
@@ -1130,6 +1151,7 @@ class BpfProbe final : public Probe {
   std::vector<bpf_program*> eg_progs_;
   std::vector<std::uint32_t> eg_prog_ids_;
   std::map<std::string, std::vector<bpf_link*>> eg_links_;
+  std::map<std::string, std::uint64_t> eg_cgids_; /* cgroup id at attach (D310) */
   EgressStatus eg_status_;
 };
 

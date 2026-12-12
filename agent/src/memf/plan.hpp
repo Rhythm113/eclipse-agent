@@ -73,4 +73,21 @@ std::vector<std::string> all_programs();
 /* True when the comma separated LSM list names "bpf". */
 bool lsm_list_has_bpf(std::string_view list);
 
+/*
+ * D177, corrected by D310: what the link check makes of an egress cgroup
+ * link. link_ok is false when the kernel no longer reports the link on a
+ * live cgroup with our program. attached is the cgroup id (the inode of
+ * the cgroup folder) when the link was made; now is the id at the same
+ * path today, 0 when the folder is gone. A cgroup the kernel removed (its
+ * last process left: a session scope at logout, a restarted service)
+ * detaches its links itself, which is not tampering.
+ */
+enum class LinkCheck {
+  Ok,       /* attached as made */
+  Tamper,   /* the same cgroup is alive but lost or changed its link */
+  Gone,     /* the cgroup was removed: drop the links */
+  Replaced, /* a new cgroup at the same path: attach to it, no event */
+};
+LinkCheck link_check(bool link_ok, unsigned long long attached, unsigned long long now);
+
 }

@@ -43,6 +43,7 @@
 #include "memf/engine.hpp"
 #include "memf/enforce.hpp"
 #include "memf/probe.hpp"
+#include "memf/plan.hpp"
 #include "memf/procfs.hpp"
 #include "memf/scanner.hpp"
 #include "memf_events.h"
@@ -2198,3 +2199,17 @@ TEST_CASE("memf hooks reach bpf_find_vma only through mf_vma_at") {
   bpf_object__close(obj);
 }
 #endif
+
+TEST_CASE("memf link check: a removed cgroup is not tampering (D310)") {
+  using memf::LinkCheck;
+  /* Attached as made. */
+  CHECK(memf::link_check(true, 4242, 4242) == LinkCheck::Ok);
+  /* The same live cgroup lost or changed its link. */
+  CHECK(memf::link_check(false, 4242, 4242) == LinkCheck::Tamper);
+  /* The cgroup folder is gone (a session scope at logout). */
+  CHECK(memf::link_check(false, 4242, 0) == LinkCheck::Gone);
+  /* A new cgroup at the same path (a restarted service). */
+  CHECK(memf::link_check(false, 4242, 5150) == LinkCheck::Replaced);
+  /* An id unknown at attach time still lets a detached link count. */
+  CHECK(memf::link_check(false, 0, 5150) == LinkCheck::Tamper);
+}
