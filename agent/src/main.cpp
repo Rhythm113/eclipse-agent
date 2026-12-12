@@ -26,7 +26,10 @@
  *
  * Since PLAN 14.23 "run" is the root broker; it starts the link as a
  * separate process ("child net", user eclipse-net) that holds no
- * capability, and acts only on commands the server signed.
+ * capability, and acts only on commands the server signed. Since stage 2
+ * (14.23.2) the eBPF programs are loaded by another ("child bpf", user
+ * eclipse-bpf) that holds only the capabilities eBPF needs and has no
+ * network.
  */
 
 #include <openssl/crypto.h>
@@ -57,6 +60,7 @@
 #include "embedded.hpp"
 #include "enroll/enroll.hpp"
 #include "memf/deadman.hpp"
+#include "privsep/bpfproc.hpp"
 #include "privsep/netproc.hpp"
 #include "privsep/sandbox.hpp"
 #include "privsep/selftest.hpp"
@@ -366,13 +370,16 @@ int cmd_install_service() {
                                    "are refused until it exists\n");
       }
     }
-    /* PLAN 14.23 D276: the user the link runs as. */
-    if (!passwd_has(eclipse::privsep::kNetUser)) {
-      if (eclipse::privsep::create_system_user(eclipse::privsep::kNetUser, "Eclipse agent network side")) {
-        std::printf("created user %s\n", eclipse::privsep::kNetUser);
+    /* PLAN 14.23 D276: the users the link and the eBPF loader run as. */
+    for (const auto& [user, comment] :
+         {std::pair<const char*, const char*>{eclipse::privsep::kNetUser, "Eclipse agent network side"},
+          {eclipse::privsep::kBpfUser, "Eclipse agent eBPF loader"}}) {
+      if (passwd_has(user)) continue;
+      if (eclipse::privsep::create_system_user(user, comment)) {
+        std::printf("created user %s\n", user);
       } else {
         (void)std::fprintf(stderr, "install-service: could not create user %s; the agent tries again when it starts\n",
-                           eclipse::privsep::kNetUser);
+                           user);
       }
     }
   } catch (const std::exception& e) {
@@ -529,6 +536,7 @@ int cmd_ensure_users() {
   }
   int rc = 0;
   for (const auto& [user, comment] : {std::pair<const char*, const char*>{eclipse::privsep::kNetUser, "Eclipse agent network side"},
+                                      {eclipse::privsep::kBpfUser, "Eclipse agent eBPF loader"},
                                       {"eclipse-script", "Eclipse custom scripts"}}) {
     if (passwd_has(user)) continue;
     if (eclipse::privsep::create_system_user(user, comment)) {
@@ -563,7 +571,9 @@ bool config_from(const std::vector<std::string>& args, eclipse::Config& cfg) {
 int cmd_child(const std::vector<std::string>& args) {
   install_signals();
   if (args.size() == 2 && args[0] == "net") return eclipse::privsep::net_main(args[1], g_stop);
+  if (args.size() == 4 && args[0] == "bpf") return eclipse::privsep::bpf_main(args[1], args[2], args[3] == "pins", g_stop);
   if (args.size() == 1 && args[0] == "attack") return eclipse::privsep::attack_main();
+  if (args.size() == 2 && args[0] == "attack-bpf") return eclipse::privsep::attack_bpf_main(args[1]);
   (void)std::fprintf(stderr, "child: started by the agent itself\n");
   return 2;
 }

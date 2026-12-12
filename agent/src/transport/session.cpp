@@ -157,6 +157,8 @@ Session::~Session() {
   dying_.clear();
   if (hub_) hub_->stop();
   if (state_) state_->flush();
+  /* The remote probes still hold bpf_ until hub_ goes; new opens stop. */
+  privsep::install_bpf_host(nullptr);
 }
 
 void Session::send(std::uint16_t channel, proto::Type type, const std::string& payload) {
@@ -255,6 +257,16 @@ void Session::enqueue_events(const std::vector<collectors::Event>& events) {
 
 void Session::start_collectors() {
   using collectors::Hub;
+  /* PLAN 14.23.2: as root, the eBPF probes run in the bpf process. Without
+     root (tests) they load here, and fail as they always did. */
+  if (::geteuid() == 0) {
+    bpf_ = std::make_unique<privsep::BpfHost>(cfg_.state_dir, cfg_.log_level);
+    bpf_->on_restart = [this](const std::string& why) {
+      sink_.event(agent_event("agent.privsep.restart", 6, {{"process", "bpf"}, {"reason", why}},
+                              "privilege separation: the bpf process " + why + "; it is started again"));
+    };
+    privsep::install_bpf_host(bpf_.get());
+  }
   state_ = std::make_unique<StateStore>(cfg_.state_dir + "/collector-state.json");
   hub_ = std::make_unique<Hub>(sink_);
   const auto& c = cfg_.collectors;
@@ -730,6 +742,7 @@ json Session::privsep_info() const {
                 {"namespaces", f.value("namespaces", json::array())}};
   }
   if (!net_error_.empty()) j["error"] = net_error_;
+  if (bpf_) j["bpf"] = bpf_->facts();
   return j;
 }
 
@@ -804,6 +817,12 @@ int Session::run(const std::atomic<bool>& stop) {
     }
     pump_bundles(now);
     check_net(now);
+    /* The status file follows the bpf process too (stage 2); written only
+       when something in it changed. */
+    if (now >= next_status_) {
+      next_status_ = now + 5000;
+      write_status();
+    }
     if (net_ && net_->want_write() && net_->flush() != privsep::Channel::Io::Ok) {
       ::kill(net_pid_, SIGKILL);
     }

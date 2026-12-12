@@ -174,6 +174,19 @@ ps 1 'eclipse/cmd/v1\x000123456789abcdef0123456789abcdef\x00cmd-1\x00edr.set\x00
 ps 2 'ZWNsaXBzZS9jbWQvdjEA' base64
 ps 3 'e 7 2\n[{},{}]' batch-events
 ps 3 'm -1 1\n[{"ts":1,"name":"cpu","value":2}]' batch-metrics
+# PLAN 14.23.2: the ring buffer walk (size selector, consumer, producer, data).
+rb() { printf "$1" | seed fuzz_ringbuf "$2"; }
+rb '\x80\x00\x00\x00\x00\x00\x00\x00\x00\x20\x00\x00\x00\x00\x00\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00alpha\x00\x00\x00\x03\x00\x00\x40\x00\x00\x00\x00abc\x00\x00\x00\x00\x00' two-records
+rb '\x81\x00\x00\x00\x00\x00\x00\x00\x00\x40\x00\x00\x00\x00\x00\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00' huge-length
+rb '\x82\x00\x00\x00\x00\x00\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x80\x00\x00\x00\x00busy' busy
+# PLAN 14.23.2: requests to the bpf process.
+br() { printf '%s' "$1" | seed fuzz_bpfreq "$2"; }
+br '{"op":"hello","args":{"self_tgid":4242,"tracepoints":{"syscalls/sys_enter_dup2":711},"log_level":"info"}}' hello
+br '{"op":"mf_config","args":{"mode":1,"combo":5,"web_uids":[33,996]}}' config
+br '{"op":"mf_jit","args":{"inodes":[[1234567,2049]]}}' jit
+br '{"op":"mf_socket_exempt","args":{"entries":[[1234567,2049,8080]]}}' exempt
+br '{"op":"mf_egress","args":{"services":[{"cgid":77,"id":1,"accepted":true,"path":"/sys/fs/cgroup/system.slice/nginx.service"}],"allow":[{"cgid":77,"addr":"00000000000000000000ffff7f000001","prefix":128,"ports":[5432]}],"nets":[{"addr":"00000000000000000000ffff0a000000","prefix":104,"flags":1}]}}' egress
+br '{"op":"mf_mark","args":{"pid":4321,"bits":128}}' mark
 regress fuzz_web_status regress-start-time-overflow \
   'AXsicG9vbCI6Ind3dyIsInByb2Nlc3MgbWFuYWdlciI6ImR5bmFtaWMiLCJzdGFydCB0aW1lIjoxNjk5OTkxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExNzExMiwibGlzdGVuIHF1ZXVlZGxlIHByb3VlIjowLCJjZXNzZXMiOjEsImFjdGl2ZSBwcm9jZXNzZXMiOjEsInRvdGFsIHByb2Nlc3NlcyI6MiwibWF4IGNoaWxkcmVvdyByZXF1ZXN0cyI6MH0='
 regress fuzz_binlog regress-bit-shift \

@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -115,6 +116,20 @@ class Probe {
      works here. Mode is off until configure() is called. */
   static std::unique_ptr<Probe> open(std::string& reason);
 
+  /* open() asks the factory when one is set (the broker: the probe runs in
+     the bpf child, D295), else loads here with open_local(). */
+  using Factory = std::unique_ptr<Probe> (*)(std::string& reason);
+  static void set_factory(Factory f);
+  static std::unique_ptr<Probe> open_local(std::string& reason);
+
+  /* In the bpf child (edr/bpf_env.hpp): the maps the broker needs, -1
+     elsewhere. The ring buffer and its size in bytes go to its reader;
+     mf_frozen and mf_lease to its watchdog (D302). */
+  virtual int ring_fd() const { return -1; }
+  virtual std::uint32_t ring_size() const { return 0; }
+  virtual int frozen_fd() const { return -1; }
+  virtual int lease_fd() const { return -1; }
+
   virtual int fd() const = 0;
   virtual int consume(const std::function<void(const void* data, std::size_t size)>& fn) = 0;
 
@@ -167,5 +182,44 @@ class Probe {
   /* Resumes every frozen process and removes the pins (a clean stop). */
   virtual void shutdown() {}
 };
+
+/*
+ * The broker's side of the kernel maps (D302): it runs the watchdog and
+ * resumes, with the map fds the bpf child hands it, and cleans up pins
+ * before the child starts. These call bpf() and need root; without eBPF
+ * support in the build they do nothing.
+ */
+namespace kernel {
+
+/* Every entry of an mf_frozen map (at most 4096). */
+std::vector<FrozenEntry> frozen_entries(int fd);
+/* Removes one entry. */
+void frozen_delete(int fd, std::uint32_t pid);
+/* Resumes a stopped process when it is still the one that was stopped. */
+bool resume(std::uint32_t pid, std::uint64_t start_time);
+/* Every entry resumed and deleted, each added to out with why. */
+void resume_all(int fd, const char* why, std::vector<ResumedEntry>* out);
+/* Writes CLOCK_MONOTONIC now_ns to the lease. */
+bool lease_write(int fd, std::uint64_t now_ns);
+/* The id of the map behind fd (0 when unknown), to tell whether a new fd
+   is the same pinned map after a restart of the child. */
+std::uint32_t map_id(int fd);
+
+/*
+ * Before the child starts (D299): picks the pin folder as the child will
+ * (the hardened unit's bind or /sys/fs/bpf/eclipse), resumes what other
+ * builds' folders hold and removes them, creates this build's folder and
+ * gives both to uid:gid, the pinned maps in it included (a pin root
+ * made cannot be reopened by eclipse-bpf). Returns the folder, empty when
+ * nothing can be pinned here.
+ */
+std::string prepare_pins(unsigned uid, unsigned gid, std::vector<ResumedEntry>& resumed);
+
+/* "category/name" of each tracepoint program of both objects, with the
+   id tracefs gives it (D298). Tracepoints tracefs does not list are left
+   out; the child then falls back as it does without tracefs. */
+std::map<std::string, int> tracepoint_ids();
+
+}
 
 }

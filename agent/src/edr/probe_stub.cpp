@@ -13,7 +13,7 @@
 
 namespace eclipse::edr {
 
-std::unique_ptr<Probe> Probe::open(std::string& reason) {
+std::unique_ptr<Probe> Probe::open_local(std::string& reason) {
   reason = "built without eBPF support";
   return nullptr;
 }

@@ -127,15 +127,22 @@ socket and acts only on commands the server signed with its command key, so a
 taken-over network side cannot act on the host. `eclipse-agent status` shows
 both processes; `eclipse-agent privsep-test` runs attacks from inside the
 network sandbox and exits 0 only when all of them fail. Custom scripts run as
-the unprivileged `eclipse-script` user.
+the unprivileged `eclipse-script` user. The eBPF probes are loaded by another
+child, user `eclipse-bpf`, with only the eBPF capabilities (CAP_BPF,
+CAP_PERFMON and CAP_NET_ADMIN; CAP_SYS_ADMIN on kernels without CAP_BPF), no
+network and its own seccomp allowlist; the broker reads their ring buffers
+itself and resumes what they freeze.
 
 ### Known limitations
 
-- **Privilege separation, first stage.** Only the network side is separated so
-  far. The collectors, the eBPF loaders and the emergency SSH server still run
-  in the root broker; later stages move them into their own unprivileged
-  processes (PLAN 14.23). The agent needs a server that signs commands: an
-  older server's host actions and setters are refused.
+- **Privilege separation, second stage.** The network side and the eBPF
+  loader are separated so far. The collectors and the emergency SSH server
+  still run in the root broker; later stages move them into their own
+  unprivileged processes (PLAN 14.23). The eBPF loader holds CAP_BPF and
+  CAP_PERFMON, which can read kernel memory, so it is as strong as root if it
+  is taken over; it reads no events, which makes that hard. The agent needs a
+  server that signs commands: an older server's host actions and setters are
+  refused.
 - **Forensic bundle uploads restart after a reconnect.** A bundle cut off by a
   reconnect is sent again from the start. Nothing is lost; the bytes are sent
   twice.

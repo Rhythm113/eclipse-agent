@@ -324,6 +324,9 @@ case "$1" in
     if ! getent passwd eclipse-net >/dev/null; then
       useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin --comment "Eclipse agent network side" eclipse-net
     fi
+    if ! getent passwd eclipse-bpf >/dev/null; then
+      useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin --comment "Eclipse agent eBPF loader" eclipse-bpf
+    fi
     if [ -d /run/systemd/system ]; then
       systemctl daemon-reload >/dev/null 2>&1 || true
       if [ -e /var/lib/eclipse-agent/agent.key ]; then

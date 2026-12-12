@@ -93,6 +93,28 @@
 #ifndef __NR_clone3
 #define __NR_clone3 435
 #endif
+/* The bpf child's calls (glibc 2.17 headers predate bpf()). */
+#if defined(__x86_64__)
+#ifndef __NR_bpf
+#define __NR_bpf 321
+#endif
+#ifndef __NR_perf_event_open
+#define __NR_perf_event_open 298
+#endif
+#ifndef __NR_memfd_create
+#define __NR_memfd_create 319
+#endif
+#elif defined(__aarch64__)
+#ifndef __NR_bpf
+#define __NR_bpf 280
+#endif
+#ifndef __NR_perf_event_open
+#define __NR_perf_event_open 241
+#endif
+#ifndef __NR_memfd_create
+#define __NR_memfd_create 279
+#endif
+#endif
 #ifndef __NR_faccessat2
 #define __NR_faccessat2 439
 #endif
@@ -111,6 +133,15 @@
 #endif
 #ifndef CLONE_NEWCGROUP
 #define CLONE_NEWCGROUP 0x02000000
+#endif
+#ifndef PR_CAP_AMBIENT_RAISE
+#define PR_CAP_AMBIENT_RAISE 2
+#endif
+#ifndef PR_SET_KEEPCAPS
+#define PR_SET_KEEPCAPS 8
+#endif
+#ifndef PR_CAPBSET_DROP
+#define PR_CAPBSET_DROP 24
 #endif
 
 namespace eclipse::privsep {
@@ -168,12 +199,32 @@ void close_from(int first) {
   } else if (exe == 4) {
     (void)::fcntl(4, F_SETFD, FD_CLOEXEC);
   }
-  close_from(exe >= 0 ? 5 : 4);
+  /* The pin folder of the bpf child: fd 5, kept across the exec. */
+  if (spec.extra_fd >= 0) {
+    if (::dup2(spec.extra_fd, kChildPinFd) != kChildPinFd) child_fail(118);
+    close_from(kChildPinFd + 1);
+  } else {
+    close_from(exe >= 0 ? 5 : 4);
+  }
+  if (spec.memlock) {
+    rlimit rl{RLIM_INFINITY, RLIM_INFINITY};
+    (void)::syscall(SYS_prlimit64, 0, RLIMIT_MEMLOCK, &rl, nullptr);
+  }
   if (new_mnt) {
     /* Nothing mounted here reaches the host, and the PID namespace gets
        its own /proc, so net sees only itself there. */
     (void)::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr);
     if (new_pid) (void)::mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, nullptr);
+  }
+  const bool keep = spec.caps != 0;
+  if (keep) {
+    /* Only the named capabilities may ever come back (best effort: needs
+       CAP_SETPCAP, which the units drop), and the permitted set survives
+       the uid change. */
+    for (int c = 0; c <= 63; ++c) {
+      if ((spec.caps & cap_bit(c)) == 0) (void)::prctl(PR_CAPBSET_DROP, c, 0, 0, 0);
+    }
+    if (::prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0) != 0) child_fail(120);
   }
   if (spec.change_user) {
     if (::syscall(SYS_setgroups, 0, nullptr) != 0) child_fail(119);
@@ -187,7 +238,20 @@ void close_from(int first) {
      leaves CAP_SYS_ADMIN in the inheritable set, and the ambient set may
      hold some too. Both go, so the child holds no capability at all. */
   (void)::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
-  {
+  if (keep) {
+    /* The bpf child: exactly spec.caps in every set, raised as ambient so
+       they survive the exec of a file without capabilities. */
+    __user_cap_header_struct hdr{_LINUX_CAPABILITY_VERSION_3, 0};
+    __user_cap_data_struct data[2] = {};
+    const auto lo = static_cast<std::uint32_t>(spec.caps & 0xffffffffULL);
+    const auto hi = static_cast<std::uint32_t>(spec.caps >> 32);
+    data[0].effective = data[0].permitted = data[0].inheritable = lo;
+    data[1].effective = data[1].permitted = data[1].inheritable = hi;
+    if (::syscall(SYS_capset, &hdr, data) != 0) child_fail(120);
+    for (int c = 0; c <= 63; ++c) {
+      if ((spec.caps & cap_bit(c)) && ::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, c, 0, 0) != 0) child_fail(120);
+    }
+  } else {
     __user_cap_header_struct hdr{_LINUX_CAPABILITY_VERSION_3, 0};
     __user_cap_data_struct data[2] = {};
     if (::syscall(SYS_capget, &hdr, data) == 0) {
@@ -223,7 +287,7 @@ constexpr std::uint64_t kLlTruncate = 1ULL << 14;
 constexpr int kLlRulePathBeneath = 1;
 constexpr unsigned kLlCreateVersion = 1U << 0;
 
-int landlock(const std::vector<std::string>& read, const std::string& rw, std::string& why) {
+int landlock(const std::vector<std::string>& read, const std::vector<std::string>& rw, std::string& why) {
   const long abi = ::syscall(__NR_landlock_create_ruleset, nullptr, 0, kLlCreateVersion);
   if (abi < 1) {
     why = errno == ENOSYS ? "the kernel has no Landlock" : (errno == EOPNOTSUPP ? "Landlock is turned off" : "Landlock refused");
@@ -248,7 +312,9 @@ int landlock(const std::vector<std::string>& read, const std::string& rw, std::s
     ::close(fd);
   };
   for (const auto& p : read) add(p, kLlReadFile | kLlReadDir);
-  if (!rw.empty()) add(rw, handled & ~kLlExecute);
+  for (const auto& p : rw) {
+    if (!p.empty()) add(p, handled & ~kLlExecute);
+  }
   add("/dev/null", kLlReadFile | kLlWriteFile);
   const long r = ::syscall(__NR_landlock_restrict_self, rs, 0);
   ::close(rs);
@@ -338,7 +404,42 @@ class Filter {
 
 #define NR(name) static_cast<long>(__NR_##name)
 
-void common_calls(Filter& f) {
+bool is_bpf(Profile p) { return p == Profile::Bpf || p == Profile::BpfAttack; }
+
+void common_calls(Filter& f, Profile p) {
+  const bool bpf = is_bpf(p);
+  /* The bpf child talks only over its socketpair: no connect, no bind. */
+  if (!bpf) {
+    for (long nr : {
+#ifdef __NR_connect
+             NR(connect),
+#endif
+#ifdef __NR_bind
+             NR(bind),
+#endif
+         }) {
+      f.allow(nr);
+    }
+  } else {
+    /* What libbpf loads, attaches and pins with (D300). libbpf 1.5 and
+       later open an object with a placeholder fd from memfd_create. */
+    for (long nr : {
+#ifdef __NR_bpf
+             NR(bpf),
+#endif
+#ifdef __NR_memfd_create
+             NR(memfd_create),
+#endif
+#ifdef __NR_perf_event_open
+             NR(perf_event_open),
+#endif
+#ifdef __NR_setrlimit
+             NR(setrlimit),
+#endif
+         }) {
+      f.allow(nr);
+    }
+  }
   for (long nr : {
 #ifdef __NR_read
            NR(read),
@@ -520,9 +621,6 @@ void common_calls(Filter& f) {
 #ifdef __NR_capget
            NR(capget),
 #endif
-#ifdef __NR_connect
-           NR(connect),
-#endif
 #ifdef __NR_sendto
            NR(sendto),
 #endif
@@ -543,9 +641,6 @@ void common_calls(Filter& f) {
 #endif
 #ifdef __NR_shutdown
            NR(shutdown),
-#endif
-#ifdef __NR_bind
-           NR(bind),
 #endif
 #ifdef __NR_getsockname
            NR(getsockname),
@@ -688,13 +783,26 @@ void common_calls(Filter& f) {
        }) {
     f.allow(nr);
   }
-  /* Sockets: local, IPv4, IPv6 and netlink (glibc's resolver) only. */
+  /* Sockets: local, IPv4, IPv6 and netlink (glibc's resolver) only; the
+     bpf child local only. */
 #ifdef __NR_socket
-  f.allow_arg(NR(socket), 0, {AF_UNIX, AF_INET, AF_INET6, AF_NETLINK});
+  if (bpf) {
+    f.allow_arg(NR(socket), 0, {AF_UNIX});
+  } else {
+    f.allow_arg(NR(socket), 0, {AF_UNIX, AF_INET, AF_INET6, AF_NETLINK});
+  }
 #endif
-  /* Terminal and non-blocking queries; nothing that reaches a device. */
+  /* Terminal and non-blocking queries; nothing that reaches a device. The
+     bpf child also turns its perf events on and gives them a program. */
 #ifdef __NR_ioctl
-  f.allow_arg(NR(ioctl), 1, {0x5401 /* TCGETS */, 0x5413 /* TIOCGWINSZ */, 0x541B /* FIONREAD */, 0x5421 /* FIONBIO */});
+  if (bpf) {
+    f.allow_arg(NR(ioctl), 1,
+                {0x5401 /* TCGETS */, 0x5413 /* TIOCGWINSZ */, 0x541B /* FIONREAD */, 0x5421 /* FIONBIO */,
+                 0x2400 /* PERF_EVENT_IOC_ENABLE */, 0x2401 /* PERF_EVENT_IOC_DISABLE */,
+                 0x40042408 /* PERF_EVENT_IOC_SET_BPF */});
+  } else {
+    f.allow_arg(NR(ioctl), 1, {0x5401 /* TCGETS */, 0x5413 /* TIOCGWINSZ */, 0x541B /* FIONREAD */, 0x5421 /* FIONBIO */});
+  }
 #endif
   /* Thread names and reading the dumpable flag; never setting it again. */
 #ifdef __NR_prctl
@@ -714,19 +822,39 @@ void common_calls(Filter& f) {
 
 #undef NR
 
-bool caps_empty() {
+/* The capability sets of this process from /proc/self/status. */
+struct CapSets {
+  bool ok = false;
+  std::uint64_t inh = 0, prm = 0, eff = 0, amb = 0;
+};
+
+CapSets read_caps() {
+  CapSets c;
   std::ifstream in("/proc/self/status");
   std::string line;
   int seen = 0;
   while (std::getline(in, line)) {
-    for (const char* k : {"CapInh:", "CapPrm:", "CapEff:", "CapAmb:"}) {
-      if (line.rfind(k, 0) != 0) continue;
+    std::uint64_t* dst = nullptr;
+    const char* k = nullptr;
+    if (line.rfind("CapInh:", 0) == 0) dst = &c.inh, k = "CapInh:";
+    if (line.rfind("CapPrm:", 0) == 0) dst = &c.prm, k = "CapPrm:";
+    if (line.rfind("CapEff:", 0) == 0) dst = &c.eff, k = "CapEff:";
+    if (line.rfind("CapAmb:", 0) == 0) dst = &c.amb, k = "CapAmb:";
+    if (!dst) continue;
+    try {
+      *dst = std::stoull(line.substr(std::strlen(k)), nullptr, 16);
       ++seen;
-      const auto v = line.substr(std::strlen(k));
-      if (v.find_first_not_of(" \t0") != std::string::npos) return false;
+    } catch (const std::exception&) {
+      return c;
     }
   }
-  return seen >= 3;
+  c.ok = seen >= 3;
+  return c;
+}
+
+bool caps_empty() {
+  const CapSets c = read_caps();
+  return c.ok && c.inh == 0 && c.prm == 0 && c.eff == 0 && c.amb == 0;
 }
 
 }
@@ -803,7 +931,7 @@ std::optional<Child> spawn(const SpawnSpec& spec, std::string& err) {
     return std::nullopt;
   }
   int sv[2];
-  if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) {
+  if (::socketpair(AF_UNIX, (spec.seqpacket ? SOCK_SEQPACKET : SOCK_STREAM) | SOCK_CLOEXEC, 0, sv) != 0) {
     err = std::string("socketpair: ") + std::strerror(errno);
     return std::nullopt;
   }
@@ -819,6 +947,19 @@ std::optional<Child> spawn(const SpawnSpec& spec, std::string& err) {
       return std::nullopt;
     }
   }
+  /* Kept out of 0 to 5, where the child places its own fds. */
+  SpawnSpec sp = spec;
+  if (spec.extra_fd >= 0) {
+    sp.extra_fd = ::fcntl(spec.extra_fd, F_DUPFD_CLOEXEC, 10);
+    if (sp.extra_fd < 0) {
+      err = std::string("dup of the pin folder: ") + std::strerror(errno);
+      ::close(sv[0]);
+      ::close(sv[1]);
+      if (exe >= 0) ::close(exe);
+      if (cwd >= 0) ::close(cwd);
+      return std::nullopt;
+    }
+  }
   /* Everything the child needs is built before the clone. */
   std::vector<std::string> args{"eclipse-agent"};
   args.insert(args.end(), spec.args.begin(), spec.args.end());
@@ -830,13 +971,19 @@ std::optional<Child> spawn(const SpawnSpec& spec, std::string& err) {
   const unsigned long ns = CLONE_NEWNS | CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWPID;
   long pid = -1;
   bool with_ns = false;
-  if (spec.namespaces) {
+  /* The bpf child tries an empty network namespace first (D300). */
+  if (spec.namespaces && spec.new_net) {
+    pid = ::syscall(SYS_clone, SIGCHLD | ns | CLONE_NEWNET, nullptr, nullptr, nullptr, nullptr);
+    with_ns = pid >= 0;
+  }
+  if (pid < 0 && spec.namespaces) {
     pid = ::syscall(SYS_clone, SIGCHLD | ns, nullptr, nullptr, nullptr, nullptr);
     with_ns = pid >= 0;
   }
   if (pid < 0) pid = ::syscall(SYS_clone, SIGCHLD, nullptr, nullptr, nullptr, nullptr);
-  if (pid == 0) child_main(sv[1], exe, cwd, spec, with_ns, with_ns, argv.data(), envp);
+  if (pid == 0) child_main(sv[1], exe, cwd, sp, with_ns, with_ns, argv.data(), envp);
   const int saved = errno;
+  if (sp.extra_fd >= 0) ::close(sp.extra_fd);
   ::close(sv[1]);
   if (exe >= 0) ::close(exe);
   if (cwd >= 0) ::close(cwd);
@@ -850,12 +997,37 @@ std::optional<Child> spawn(const SpawnSpec& spec, std::string& err) {
 }
 
 bool lock_down(Profile p, const std::string& rw_dir, LockFacts& facts, std::string& err) {
+  return lock_down(p, std::vector<std::string>{rw_dir}, 0, facts, err);
+}
+
+bool lock_down(Profile p, const std::vector<std::string>& rw_dirs, std::uint64_t caps, LockFacts& facts,
+               std::string& err) {
   (void)::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
   if (::getuid() == 0 || ::geteuid() == 0) {
     err = "refusing to run as root";
     return false;
   }
-  if (!caps_empty()) {
+  if (is_bpf(p)) {
+    /* Exactly the named set, and nothing an exec could pass on (D301). */
+    (void)::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
+    __user_cap_header_struct hdr{_LINUX_CAPABILITY_VERSION_3, 0};
+    __user_cap_data_struct data[2] = {};
+    if (::syscall(SYS_capget, &hdr, data) == 0) {
+      data[0].inheritable = 0;
+      data[1].inheritable = 0;
+      (void)::syscall(SYS_capset, &hdr, data);
+    }
+    const CapSets c = read_caps();
+    const std::uint64_t allowed = cap_bit(kCapBpf) | cap_bit(kCapPerfmon) | cap_bit(kCapNetAdmin) | cap_bit(kCapSysAdmin);
+    if (caps == 0 || (caps & ~allowed) != 0) {
+      err = "the capability set asked for is not one of the bpf sets";
+      return false;
+    }
+    if (!c.ok || c.eff != caps || c.prm != caps || c.inh != 0 || c.amb != 0) {
+      err = "the process does not hold exactly " + cap_names(caps);
+      return false;
+    }
+  } else if (!caps_empty()) {
     err = "the process holds a capability";
     return false;
   }
@@ -864,15 +1036,90 @@ bool lock_down(Profile p, const std::string& rw_dir, LockFacts& facts, std::stri
     return false;
   }
   std::string why;
-  const std::vector<std::string> read = {"/etc", "/usr", "/lib", "/lib64", "/run", "/proc/self",
-                                         "/sys/devices/system/cpu", "/dev/urandom", "/dev/random"};
-  facts.landlock_abi = landlock(read, p == Profile::Net ? rw_dir : std::string(), why);
+  std::vector<std::string> read = {"/etc", "/usr", "/lib", "/lib64", "/run", "/proc/self",
+                                   "/sys/devices/system/cpu", "/dev/urandom", "/dev/random"};
+  if (is_bpf(p)) {
+    /* The kernel BTF, the perf PMUs (kprobe type and format, reached
+       through /sys/bus and resolved to /sys/devices), the cgroups egress
+       attaches to, the LSM list and the kernel symbols. */
+    for (const char* x : {"/sys/kernel/btf", "/sys/bus/event_source", "/sys/devices", "/sys/fs/cgroup",
+                          "/sys/kernel/security", "/proc/kallsyms", "/proc/version_signature"}) {
+      read.emplace_back(x);
+    }
+  }
+  std::vector<std::string> rw;
+  if (p == Profile::Net || p == Profile::Bpf) rw = rw_dirs;
+  facts.landlock_abi = landlock(read, rw, why);
   facts.landlock = facts.landlock_abi > 0;
   Filter f;
-  common_calls(f);
+  common_calls(f, p);
   if (!f.install(err)) return false;
   facts.seccomp = true;
   return true;
+}
+
+int cap_last_cap() {
+  auto t = fs::read_file("/proc/sys/kernel/cap_last_cap", 64);
+  if (!t) return -1;
+  try {
+    return std::stoi(*t);
+  } catch (const std::exception&) {
+    return -1;
+  }
+}
+
+std::uint64_t own_permitted() {
+  __user_cap_header_struct hdr{_LINUX_CAPABILITY_VERSION_3, 0};
+  __user_cap_data_struct data[2] = {};
+  if (::syscall(SYS_capget, &hdr, data) != 0) return 0;
+  return static_cast<std::uint64_t>(data[0].permitted) | (static_cast<std::uint64_t>(data[1].permitted) << 32);
+}
+
+std::uint64_t bpf_caps(std::string& why) {
+  const std::uint64_t have = own_permitted();
+  const std::uint64_t modern = cap_bit(kCapBpf) | cap_bit(kCapPerfmon) | cap_bit(kCapNetAdmin);
+  const std::uint64_t legacy = cap_bit(kCapSysAdmin) | cap_bit(kCapNetAdmin);
+  if (cap_last_cap() >= kCapBpf) {
+    if ((have & modern) == modern) {
+      why = "cap_bpf, cap_perfmon and cap_net_admin";
+      return modern;
+    }
+    why = "the agent does not hold " + cap_names(modern & ~have) + " (its unit or container bounds them away), so ";
+  } else {
+    why = "this kernel has no CAP_BPF, so ";
+  }
+  if ((have & legacy) == legacy) {
+    why += "cap_sys_admin and cap_net_admin";
+    return legacy;
+  }
+  if (have & cap_bit(kCapSysAdmin)) {
+    why += "cap_sys_admin only (cap_net_admin is missing: no egress programs)";
+    return cap_bit(kCapSysAdmin);
+  }
+  why += "nothing: the agent holds neither cap_bpf nor cap_sys_admin";
+  return 0;
+}
+
+std::string cap_names(std::uint64_t caps) {
+  struct Name {
+    int bit;
+    const char* name;
+  };
+  static const Name names[] = {{kCapBpf, "cap_bpf"},
+                               {kCapPerfmon, "cap_perfmon"},
+                               {kCapNetAdmin, "cap_net_admin"},
+                               {kCapSysAdmin, "cap_sys_admin"}};
+  std::string out;
+  std::uint64_t rest = caps;
+  for (const auto& n : names) {
+    if (!(caps & cap_bit(n.bit))) continue;
+    out += (out.empty() ? "" : ",") + std::string(n.name);
+    rest &= ~cap_bit(n.bit);
+  }
+  for (int c = 0; c < 64; ++c) {
+    if (rest & cap_bit(c)) out += (out.empty() ? "cap_" : ",cap_") + std::to_string(c);
+  }
+  return out.empty() ? "none" : out;
 }
 
 nlohmann::json process_facts(pid_t pid) {

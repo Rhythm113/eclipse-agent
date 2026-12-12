@@ -116,15 +116,18 @@ eclipse_system_user() {
 }
 
 : <<'NOTE'
-/* The users of the agent: eclipse-script for custom scripts (SCRIPTS.md)
-   and eclipse-net for the link (PLAN 14.23 D276; the agent also makes it
-   when it starts and it is missing). */
+/* The users of the agent: eclipse-script for custom scripts (SCRIPTS.md),
+   eclipse-net for the link (PLAN 14.23 D276) and eclipse-bpf for the eBPF
+   loader (14.23.2); the agent also makes the last two when it starts and
+   they are missing. */
 NOTE
 eclipse_script_user() {
   eclipse_system_user eclipse-script "Eclipse custom scripts" ||
     echo "eclipse-agent: could not create the user eclipse-script; custom scripts need it (SCRIPTS.md)" >&2
   eclipse_system_user eclipse-net "Eclipse agent network side" ||
     echo "eclipse-agent: could not create the user eclipse-net; the agent tries again when it starts" >&2
+  eclipse_system_user eclipse-bpf "Eclipse agent eBPF loader" ||
+    echo "eclipse-agent: could not create the user eclipse-bpf; the agent tries again when it starts" >&2
 }
 
 eclipse_restart_if_running() {

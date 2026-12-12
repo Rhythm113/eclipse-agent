@@ -133,6 +133,11 @@ add_library(eclipse_agent_core STATIC
   src/privsep/sandbox.cpp
   src/privsep/netproc.cpp
   src/privsep/selftest.cpp
+  src/privsep/ringbuf.cpp
+  src/privsep/bpfwire.cpp
+  src/privsep/bpfproc.cpp
+  src/privsep/bpfhost.cpp
+  src/edr/bpf_env.cpp
   src/transport/spool.cpp
   src/enroll/enroll.cpp
   src/core/process.cpp
@@ -352,7 +357,7 @@ endif()
 set(ECLIPSE_FUZZ_TARGETS
   fuzz_frame fuzz_elf fuzz_config fuzz_http fuzz_crash fuzz_logs fuzz_procfs
   fuzz_web_status fuzz_smart fuzz_binlog fuzz_pgoutput fuzz_sql fuzz_payload fuzz_scripts
-  fuzz_dns fuzz_ws fuzz_memforensics fuzz_privsep)
+  fuzz_dns fuzz_ws fuzz_memforensics fuzz_privsep fuzz_ringbuf fuzz_bpfreq)
 
 if(ECLIPSE_BUILD_FUZZ OR ECLIPSE_FUZZ_STANDALONE)
   if(ECLIPSE_BUILD_FUZZ AND NOT ECLIPSE_FUZZ_STANDALONE AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")

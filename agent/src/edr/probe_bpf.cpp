@@ -23,6 +23,11 @@
  * The DNS kprobes (udp_sendmsg, udpv6_sendmsg, tcp_sendmsg) are loaded with
  * the rest but attached only while the kinds include EDR_KIND_DNS, so a
  * host with DNS logging off pays nothing for them on its sends.
+ *
+ * In the bpf child (bpf_env.hpp, PLAN 14.23.2) the probe does not read its
+ * ring buffer: ring_fd() goes to the broker's reader. The agent pid in
+ * the config map is the broker's, and the downgraded BTF is written to
+ * the child's own folder.
  */
 
 #include <bpf/bpf.h>
@@ -48,6 +53,7 @@
 #include <mutex>
 
 #include "core/log.hpp"
+#include "edr/bpf_env.hpp"
 #include "edr/btf_fix.hpp"
 #include "edr/probe.hpp"
 #include "edr_bpf_object.hpp"
@@ -218,8 +224,11 @@ class BpfProbe final : public Probe {
       dns_probes_.push_back(std::move(st));
     }
 
+    ring_fd_ = bpf_map__fd(events);
+    ring_size_ = bpf_map__max_entries(events);
+    if (bpfenv::env().child) return true;
     errno = 0;
-    rb_ = ring_buffer__new(bpf_map__fd(events), &BpfProbe::on_sample, this, nullptr);
+    rb_ = ring_buffer__new(ring_fd_, &BpfProbe::on_sample, this, nullptr);
     if (failed(rb_)) {
       rb_ = nullptr;
       reason = "cannot open the eBPF ring buffer";
@@ -229,6 +238,8 @@ class BpfProbe final : public Probe {
   }
 
   int fd() const override { return rb_ ? ring_buffer__epoll_fd(rb_) : -1; }
+  int ring_fd() const override { return bpfenv::env().child ? ring_fd_ : -1; }
+  std::uint32_t ring_size() const override { return bpfenv::env().child ? ring_size_ : 0; }
 
   int consume(const std::function<void(const void*, std::size_t)>& fn) override {
     if (!rb_) return 0;
@@ -241,7 +252,7 @@ class BpfProbe final : public Probe {
   bool set_kinds(std::uint32_t kinds) override {
     std::uint32_t key = 0;
     edr_cfg c{};
-    c.self_tgid = static_cast<std::uint32_t>(::getpid());
+    c.self_tgid = bpfenv::agent_tgid();
     c.kinds = kinds;
     /* Attach the DNS probes before reporting starts, detach after it stops. */
     if (kinds & EDR_KIND_DNS) attach_dns();
@@ -285,7 +296,8 @@ class BpfProbe final : public Probe {
       reason = "libbpf " + libbpf_name() + " cannot read this kernel's BTF and it cannot be downgraded: " + d.error;
       return false;
     }
-    char name[] = "/tmp/eclipse-agent-btf-XXXXXX";
+    std::string tmpl = bpfenv::env().scratch_dir + "/eclipse-agent-btf-XXXXXX";
+    char* name = tmpl.data();
     const int fd = ::mkstemp(name);
     if (fd < 0) {
       reason = std::string("cannot write the downgraded kernel BTF: ") + std::strerror(errno);
@@ -400,6 +412,8 @@ class BpfProbe final : public Probe {
 
   bpf_object* obj_ = nullptr;
   ring_buffer* rb_ = nullptr;
+  int ring_fd_ = -1;
+  std::uint32_t ring_size_ = 0;
   bpf_map* drops_map_ = nullptr;
   int cfg_fd_ = -1;
   std::vector<bpf_link*> links_;
@@ -418,7 +432,7 @@ class BpfProbe final : public Probe {
 
 }
 
-std::unique_ptr<Probe> Probe::open(std::string& reason) {
+std::unique_ptr<Probe> Probe::open_local(std::string& reason) {
   if (!kernel_btf()) {
     reason = "the kernel has no BTF type information (/sys/kernel/btf/vmlinux)";
     return nullptr;

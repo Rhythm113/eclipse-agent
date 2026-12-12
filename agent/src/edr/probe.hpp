@@ -42,6 +42,12 @@ class Probe {
      probes() and the rest keep working; when none attaches open() fails. */
   static std::unique_ptr<Probe> open(std::string& reason);
 
+  /* open() asks the factory when one is set (the broker: the probe runs in
+     the bpf child, D295), else loads here with open_local(). */
+  using Factory = std::unique_ptr<Probe> (*)(std::string& reason);
+  static void set_factory(Factory f);
+  static std::unique_ptr<Probe> open_local(std::string& reason);
+
   /* Descriptor that becomes readable when records are waiting. */
   virtual int fd() const = 0;
 
@@ -60,6 +66,11 @@ class Probe {
   /* The DNS probes, attached only while the kinds include EDR_KIND_DNS;
      empty when this probe has none. */
   virtual std::vector<ProbeState> dns_probes() const { return {}; }
+
+  /* In the bpf child (bpf_env.hpp): the ring buffer map and its size in
+     bytes, handed to the broker's reader. -1 and 0 elsewhere. */
+  virtual int ring_fd() const { return -1; }
+  virtual std::uint32_t ring_size() const { return 0; }
 };
 
 /* Kernel release (uname -r) and whether /sys/kernel/btf/vmlinux exists,

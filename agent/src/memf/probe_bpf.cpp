@@ -30,6 +30,15 @@
  *     of each web service.
  *   - the link check (D177): a cgroup link detached or given another
  *     program is attached again.
+ *
+ * Stage 2 of the privilege separation (PLAN 14.23.2): the broker opens
+ * this probe in the bpf child (edr/bpf_env.hpp). There it only loads,
+ * attaches and serves the maps: the ring buffer, mf_frozen and mf_lease go
+ * to the broker, which reads the events and runs the watchdog with its own
+ * CAP_KILL (D302); the broker cleans up other builds' pins before the
+ * child starts and hands it the pin folder as an fd (D299); tracepoints
+ * attach with the ids the broker read from tracefs (D298). The kernel::
+ * functions at the end are the broker's half.
  */
 
 #include <bpf/bpf.h>
@@ -40,10 +49,12 @@
 #endif
 #include <dirent.h>
 #include <fcntl.h>
+#include <linux/perf_event.h>
 #include <signal.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <time.h>
 #include <unistd.h>
@@ -63,12 +74,18 @@
 #include <thread>
 
 #include "core/log.hpp"
+#include "edr/bpf_env.hpp"
 #include "edr/btf_fix.hpp"
 #include "memf/collect.hpp"
 #include "memf/plan.hpp"
 #include "memf/probe.hpp"
 #include "memf_bpf_object.hpp"
 #include "memf_events.h"
+
+/* Linux 3.14; the universal build's headers are older. */
+#ifndef PERF_FLAG_FD_CLOEXEC
+#define PERF_FLAG_FD_CLOEXEC (1UL << 3)
+#endif
 
 namespace eclipse::memf {
 
@@ -239,6 +256,71 @@ bool read_file(const char* path, std::string& out) {
   return true;
 }
 
+/*
+ * The folder that holds one folder of pins per build. D259: under the
+ * hardened unit ProtectKernelTunables keeps /sys/fs/bpf read-only, and
+ * systemd lets no ReadWritePaths or BindPaths undo that. The unit binds
+ * only /sys/fs/bpf/eclipse to kUnitPins instead, so the agent pins there;
+ * run outside the unit it uses /sys/fs/bpf/eclipse. Empty when /sys/fs/bpf
+ * is not a bpf file system.
+ */
+std::string pin_root() {
+  if (is_bpffs(kUnitPins)) {
+    const std::string root = std::string(kUnitPins) + "/memf";
+    ::mkdir(root.c_str(), 0700);
+    return root;
+  }
+  if (is_bpffs(kBpfFs)) {
+    ::mkdir("/sys/fs/bpf/eclipse", 0700);
+    ::mkdir(kPinRoot, 0700);
+    return kPinRoot;
+  }
+  log::debug("memf: ", kBpfFs, " is not a bpf file system; nothing is pinned");
+  return {};
+}
+
+/* "category/name" of a tracepoint program, from its section; empty for
+   other programs. */
+std::string tracepoint_of(const bpf_program* prog) {
+  const char* sec = bpf_program__section_name(prog);
+  if (!sec) return {};
+  const std::string s = sec;
+  if (s.rfind("tracepoint/", 0) == 0) return s.substr(11);
+  if (s.rfind("tp/", 0) == 0) return s.substr(3);
+  return {};
+}
+
+/*
+ * D298: in the bpf child a tracepoint attaches with the id the broker read
+ * from tracefs (libbpf would read it there itself and fail); everything
+ * else, and a tracepoint without an id, attaches as libbpf does.
+ */
+bpf_link* attach_prog(bpf_program* prog) {
+  const auto& env = bpfenv::env();
+  if (env.child) {
+    const std::string tp = tracepoint_of(prog);
+    const auto it = tp.empty() ? env.tracepoint_ids.end() : env.tracepoint_ids.find(tp);
+    if (it != env.tracepoint_ids.end()) {
+      perf_event_attr attr{};
+      attr.type = PERF_TYPE_TRACEPOINT;
+      attr.size = sizeof(attr);
+      attr.config = static_cast<std::uint64_t>(it->second);
+      attr.sample_period = 1;
+      attr.wakeup_events = 1;
+      const int pfd = static_cast<int>(::syscall(__NR_perf_event_open, &attr, -1, 0, -1, PERF_FLAG_FD_CLOEXEC));
+      if (pfd < 0) return nullptr;
+      bpf_link* link = bpf_program__attach_perf_event(prog, pfd);
+      if (failed(link)) {
+        const int e = errno;
+        ::close(pfd);
+        errno = e;
+      }
+      return link;
+    }
+  }
+  return bpf_program__attach(prog);
+}
+
 class BpfProbe final : public Probe {
  public:
   ~BpfProbe() override {
@@ -309,6 +391,17 @@ class BpfProbe final : public Probe {
       info_.fallback = "libbpf " + libbpf_name() + " cannot read this kernel's BTF (kprobes only)";
     }
 
+    frozen_fd_ = map_fd("mf_frozen");
+    lease_fd_ = map_fd("mf_lease");
+    ring_size_ = bpf_map__max_entries(events_);
+    struct stat st {};
+    if (::stat("/proc/self/exe", &st) == 0) {
+      agent_ino_ = static_cast<std::uint64_t>(st.st_ino);
+      agent_dev_ = (static_cast<std::uint32_t>(major(st.st_dev)) << 20) | static_cast<std::uint32_t>(minor(st.st_dev));
+    }
+    /* The bpf child stops here: the broker reads the ring buffer and runs
+       the watchdog with the fds it is handed (D296, D302). */
+    if (bpfenv::env().child) return true;
     errno = 0;
     rb_ = ring_buffer__new(bpf_map__fd(events_), &BpfProbe::on_sample, this, nullptr);
     if (failed(rb_)) {
@@ -316,17 +409,10 @@ class BpfProbe final : public Probe {
       reason = "cannot open the eBPF ring buffer";
       return false;
     }
-    frozen_fd_ = map_fd("mf_frozen");
-    lease_fd_ = map_fd("mf_lease");
     /* D168: whatever an earlier agent left stopped is resumed now. */
     {
       std::lock_guard<std::mutex> lk(mu_);
       resume_all(frozen_fd_, "startup", &resumed_);
-    }
-    struct stat st {};
-    if (::stat("/proc/self/exe", &st) == 0) {
-      agent_ino_ = static_cast<std::uint64_t>(st.st_ino);
-      agent_dev_ = (static_cast<std::uint32_t>(major(st.st_dev)) << 20) | static_cast<std::uint32_t>(minor(st.st_dev));
     }
     last_hb_ms_.store(static_cast<std::int64_t>(mono_ns() / 1000000ULL));
     watchdog_ = std::thread([this] { watch(); });
@@ -334,6 +420,10 @@ class BpfProbe final : public Probe {
   }
 
   int fd() const override { return rb_ ? ring_buffer__epoll_fd(rb_) : -1; }
+  int ring_fd() const override { return bpfenv::env().child && events_ ? bpf_map__fd(events_) : -1; }
+  std::uint32_t ring_size() const override { return bpfenv::env().child ? ring_size_ : 0; }
+  int frozen_fd() const override { return bpfenv::env().child ? frozen_fd_ : -1; }
+  int lease_fd() const override { return bpfenv::env().child ? lease_fd_ : -1; }
 
   int consume(const std::function<void(const void*, std::size_t)>& fn) override {
     if (!rb_) return 0;
@@ -345,7 +435,7 @@ class BpfProbe final : public Probe {
 
   bool configure(std::uint32_t mode, std::uint32_t combo_per_min, const std::vector<std::uint32_t>& web_uids) override {
     mf_cfg c{};
-    c.self_tgid = static_cast<std::uint32_t>(::getpid());
+    c.self_tgid = bpfenv::agent_tgid();
     c.mode = mode;
     c.combo_per_min = combo_per_min;
     for (auto u : web_uids) {
@@ -606,7 +696,10 @@ class BpfProbe final : public Probe {
   void shutdown() override {
     stop_watchdog();
     configure(MF_MODE_OFF, 0, {});
-    {
+    /* In the bpf child the broker resumes, with its own fd of mf_frozen,
+       and removes the emptied folder. */
+    const bool child = bpfenv::env().child;
+    if (!child) {
       std::lock_guard<std::mutex> lk(mu_);
       resume_all(frozen_fd_, "stop", nullptr);
     }
@@ -617,7 +710,7 @@ class BpfProbe final : public Probe {
         auto* m = bpf_object__find_map_by_name(obj_, name);
         if (m) bpf_map__unpin(m, nullptr);
       }
-      ::rmdir(pin_dir_.c_str());
+      if (!child) ::rmdir(pin_dir_.c_str());
     }
   }
 
@@ -660,23 +753,14 @@ class BpfProbe final : public Probe {
   /* ---- pins (D176) ---- */
 
   void setup_pins() {
-    /*
-     * D259: under the hardened unit ProtectKernelTunables keeps /sys/fs/bpf
-     * read-only, and systemd lets no ReadWritePaths or BindPaths undo that.
-     * The unit binds only /sys/fs/bpf/eclipse to kUnitPins instead, so the
-     * agent pins there; run outside the unit it uses /sys/fs/bpf/eclipse.
-     */
-    std::string root;
-    if (is_bpffs(kUnitPins)) {
-      root = std::string(kUnitPins) + "/memf";
-    } else if (is_bpffs(kBpfFs)) {
-      ::mkdir("/sys/fs/bpf/eclipse", 0700);
-      root = kPinRoot;
-    } else {
-      log::debug("memf: ", kBpfFs, " is not a bpf file system; nothing is pinned");
+    /* The bpf child pins in the folder the broker prepared (D299). */
+    if (bpfenv::env().child) {
+      const int dfd = bpfenv::env().pin_dir_fd;
+      if (dfd >= 0) pin_dir_ = "/proc/self/fd/" + std::to_string(dfd);
       return;
     }
-    ::mkdir(root.c_str(), 0700);
+    const std::string root = pin_root();
+    if (root.empty()) return;
     const std::string mine = object_hash();
     /* Directories of other builds: resume what they stopped, remove them. */
     if (DIR* d = ::opendir(root.c_str())) {
@@ -898,7 +982,7 @@ class BpfProbe final : public Probe {
         return false;
       }
       errno = 0;
-      bpf_link* link = bpf_program__attach(prog);
+      bpf_link* link = attach_prog(prog);
       if (failed(link)) {
         err = st.name + " " + attach_error(link);
         return false;
@@ -915,7 +999,7 @@ class BpfProbe final : public Probe {
         st.error = "missing from the object";
       } else {
         errno = 0;
-        bpf_link* link = bpf_program__attach(prog);
+        bpf_link* link = attach_prog(prog);
         if (failed(link)) {
           st.error = attach_error(link);
         } else {
@@ -975,7 +1059,8 @@ class BpfProbe final : public Probe {
       reason = "libbpf " + libbpf_name() + " cannot read this kernel's BTF and it cannot be downgraded: " + d.error;
       return false;
     }
-    char name[] = "/tmp/eclipse-agent-memf-btf-XXXXXX";
+    std::string tmpl = bpfenv::env().scratch_dir + "/eclipse-agent-memf-btf-XXXXXX";
+    char* name = tmpl.data();
     const int fd = ::mkstemp(name);
     if (fd < 0) {
       reason = std::string("cannot write the downgraded kernel BTF: ") + std::strerror(errno);
@@ -1023,6 +1108,7 @@ class BpfProbe final : public Probe {
 
   std::string self_error_;
   std::string pin_dir_;
+  std::uint32_t ring_size_ = 0;
   int frozen_fd_ = -1;
   int lease_fd_ = -1;
   std::uint64_t agent_ino_ = 0;
@@ -1049,7 +1135,7 @@ class BpfProbe final : public Probe {
 
 }
 
-std::unique_ptr<Probe> Probe::open(std::string& reason) {
+std::unique_ptr<Probe> Probe::open_local(std::string& reason) {
   if (::access(kVmlinuxBtf, R_OK) != 0) {
     reason = "the kernel has no BTF type information (/sys/kernel/btf/vmlinux)";
     return nullptr;
@@ -1057,6 +1143,123 @@ std::unique_ptr<Probe> Probe::open(std::string& reason) {
   auto p = std::make_unique<BpfProbe>();
   if (!p->init(reason)) return nullptr;
   return p;
+}
+
+/* ---- the broker's half (D299, D302) ---- */
+
+namespace kernel {
+
+std::vector<FrozenEntry> frozen_entries(int fd) {
+  std::vector<FrozenEntry> out;
+  if (fd < 0) return out;
+  std::uint32_t key = 0, next = 0;
+  const std::uint32_t* prev = nullptr;
+  while (out.size() < 4096 && bpf_map_get_next_key(fd, prev, &next) == 0) {
+    mf_frozen_v v{};
+    if (bpf_map_lookup_elem(fd, &next, &v) == 0) out.push_back(FrozenEntry{next, v.start_time, v.ts});
+    key = next;
+    prev = &key;
+  }
+  return out;
+}
+
+void frozen_delete(int fd, std::uint32_t pid) {
+  if (fd >= 0) bpf_map_delete_elem(fd, &pid);
+}
+
+bool resume(std::uint32_t pid, std::uint64_t start_time) { return memf::resume(pid, start_time); }
+
+void resume_all(int fd, const char* why, std::vector<ResumedEntry>* out) { memf::resume_all(fd, why, out); }
+
+bool lease_write(int fd, std::uint64_t now_ns) {
+  if (fd < 0) return false;
+  std::uint32_t key = 0;
+  return bpf_map_update_elem(fd, &key, &now_ns, BPF_ANY) == 0;
+}
+
+std::uint32_t map_id(int fd) {
+  if (fd < 0) return 0;
+  bpf_map_info mi{};
+  std::uint32_t len = sizeof(mi);
+  return bpf_obj_get_info_by_fd(fd, &mi, &len) == 0 ? mi.id : 0;
+}
+
+std::string prepare_pins(unsigned uid, unsigned gid, std::vector<ResumedEntry>& resumed) {
+  const std::string root = pin_root();
+  if (root.empty()) return {};
+  const std::string mine = object_hash();
+  /* Folders of other builds: resume what they stopped, remove them. */
+  if (DIR* d = ::opendir(root.c_str())) {
+    while (dirent* e = ::readdir(d)) {
+      const std::string n = e->d_name;
+      if (n == "." || n == ".." || n == mine || n.size() != 16) continue;
+      const std::string dir = root + "/" + n;
+      const int fd = bpf_obj_get((dir + "/mf_frozen").c_str());
+      if (fd >= 0) {
+        memf::resume_all(fd, "startup", &resumed);
+        ::close(fd);
+      }
+      for (const char* f : kPinned) ::unlink((dir + "/" + f).c_str());
+      ::rmdir(dir.c_str());
+    }
+    ::closedir(d);
+  }
+  const std::string dir = root + "/" + mine;
+  if (::mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) {
+    log::warn("memf: cannot create ", dir, ": ", std::strerror(errno));
+    return {};
+  }
+  /* The folder and what an earlier run pinned there (root's, before this
+     stage) become the child's; a pin that cannot be handed over is
+     resumed and removed, and the child pins a new one. */
+  for (const char* f : kPinned) {
+    const std::string pin = dir + "/" + f;
+    struct stat st {};
+    if (::lstat(pin.c_str(), &st) != 0) continue;
+    if (::chown(pin.c_str(), uid, gid) == 0) continue;
+    log::warn("memf: cannot hand ", pin, " to the bpf process: ", std::strerror(errno), "; removing it");
+    if (std::strcmp(f, "mf_frozen") == 0) {
+      const int fd = bpf_obj_get(pin.c_str());
+      if (fd >= 0) {
+        memf::resume_all(fd, "startup", &resumed);
+        ::close(fd);
+      }
+    }
+    ::unlink(pin.c_str());
+  }
+  if (::chown(root.c_str(), uid, gid) != 0 || ::chown(dir.c_str(), uid, gid) != 0) {
+    log::warn("memf: cannot hand the pin folder to the bpf process: ", std::strerror(errno), "; nothing is pinned");
+    return {};
+  }
+  return dir;
+}
+
+std::map<std::string, int> tracepoint_ids() {
+  std::map<std::string, int> out;
+  libbpf_set_print(print_fn);
+  errno = 0;
+  bpf_object* obj = bpfc::open_mem(kMemfBpfObject, sizeof(kMemfBpfObject), std::string());
+  if (failed(obj)) return out;
+  bpf_program* p = nullptr;
+  bpf_object__for_each_program(p, obj) {
+    const std::string tp = tracepoint_of(p);
+    if (tp.empty() || out.count(tp) || tp.find("..") != std::string::npos) continue;
+    for (const char* base : {"/sys/kernel/tracing/events/", "/sys/kernel/debug/tracing/events/"}) {
+      std::string text;
+      if (!read_file((std::string(base) + tp + "/id").c_str(), text)) continue;
+      try {
+        const int id = std::stoi(text);
+        if (id > 0) out[tp] = id;
+      } catch (const std::exception& e) {
+        log::debug("memf: tracepoint ", tp, " has no usable id: ", e.what());
+      }
+      break;
+    }
+  }
+  bpf_object__close(obj);
+  return out;
+}
+
 }
 
 }

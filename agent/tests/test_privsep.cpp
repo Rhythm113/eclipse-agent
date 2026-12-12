@@ -3,7 +3,9 @@
  * Author: Rhythm113
  *
  * Privilege separation stage 1 (PLAN 14.23): command envelopes, the
- * command key, the ledger, the broker channel and its allowlists.
+ * command key, the ledger, the broker channel and its allowlists. Stage 2
+ * (14.23.2): the ring buffer walk, the bpf request checker, the bpf
+ * channel's fd passing and the JSON of the probe types.
  */
 
 #include <sodium.h>
@@ -12,15 +14,20 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
 #include "check.hpp"
 #include "core/fsutil.hpp"
+#include "privsep/bpfproc.hpp"
+#include "privsep/bpfwire.hpp"
 #include "privsep/channel.hpp"
 #include "privsep/envelope.hpp"
 #include "privsep/netproc.hpp"
+#include "privsep/ringbuf.hpp"
 #include "privsep/sandbox.hpp"
 #include "transport/esc.hpp"
 #include "transport/frame.hpp"
@@ -261,4 +268,200 @@ TEST_CASE("privsep: accounts come from /etc/passwd") {
   if (root) CHECK_EQ(root->uid, 0u);
   CHECK(!find_account("no-such-user-eclipse-test").has_value());
   CHECK(!find_account("").has_value());
+}
+
+/* ---- stage 2 (PLAN 14.23.2) ---- */
+
+namespace {
+
+/* A ring of size bytes laid out twice, as the kernel maps it. */
+struct FakeRing {
+  std::uint64_t size;
+  std::vector<std::uint64_t> words;
+  std::uint64_t prod = 0;
+  explicit FakeRing(std::uint64_t sz) : size(sz), words(static_cast<std::size_t>(2 * sz / 8), 0) {}
+  std::uint8_t* mem() { return reinterpret_cast<std::uint8_t*>(words.data()); }
+  /* Writes a record at prod (both copies), flags in the length word. */
+  void put(const std::string& body, std::uint32_t flags = 0) {
+    const std::uint64_t at = prod & (size - 1);
+    const std::uint32_t len = static_cast<std::uint32_t>(body.size()) | flags;
+    std::vector<std::uint8_t> rec(8 + body.size(), 0);
+    std::memcpy(rec.data(), &len, 4);
+    std::memcpy(rec.data() + 8, body.data(), body.size());
+    for (std::size_t i = 0; i < rec.size(); ++i) {
+      mem()[(at + i) % size] = rec[i];
+      mem()[size + (at + i) % size] = rec[i];
+    }
+    prod += (8 + body.size() + 7) & ~std::uint64_t{7};
+  }
+};
+
+std::vector<std::string> drain(FakeRing& r, std::uint64_t cons, WalkResult* out = nullptr) {
+  std::vector<std::string> got;
+  const auto res = walk(r.mem(), r.size, cons, r.prod, 1000,
+                        [&](const void* p, std::size_t n) { got.emplace_back(static_cast<const char*>(p), n); });
+  if (out) *out = res;
+  return got;
+}
+
+}
+
+TEST_CASE("privsep: the ring buffer walk hands on records and skips discarded ones") {
+  FakeRing r(4096);
+  r.put("alpha");
+  r.put("dropped", kRingDiscardBit);
+  r.put("beta-beta");
+  WalkResult res;
+  const auto got = drain(r, 0, &res);
+  CHECK_EQ(got.size(), 2u);
+  if (got.size() == 2) {
+    CHECK_EQ(got[0], std::string("alpha"));
+    CHECK_EQ(got[1], std::string("beta-beta"));
+  }
+  CHECK_EQ(res.cons, r.prod);
+  CHECK(!res.bad);
+}
+
+TEST_CASE("privsep: the ring buffer walk stops at a record still being written") {
+  FakeRing r(4096);
+  r.put("done");
+  const std::uint64_t busy_at = r.prod;
+  r.put("writing", kRingBusyBit);
+  WalkResult res;
+  const auto got = drain(r, 0, &res);
+  CHECK_EQ(got.size(), 1u);
+  CHECK_EQ(res.cons, busy_at);
+}
+
+TEST_CASE("privsep: a record across the end of the ring reads as one") {
+  FakeRing r(4096);
+  r.prod = 4096 - 16;
+  const std::string body(40, 'w');
+  r.put(body);
+  const auto got = drain(r, 4096 - 16);
+  CHECK_EQ(got.size(), 1u);
+  if (!got.empty()) CHECK_EQ(got[0], body);
+}
+
+TEST_CASE("privsep: lengths that do not fit stop the walk") {
+  FakeRing r(4096);
+  r.put("fine");
+  /* A length past the ring. */
+  const std::uint32_t huge = 5000;
+  std::memcpy(r.mem() + (r.prod & 4095), &huge, 4);
+  std::memcpy(r.mem() + 4096 + (r.prod & 4095), &huge, 4);
+  r.prod += 64;
+  WalkResult res;
+  const auto got = drain(r, 0, &res);
+  CHECK_EQ(got.size(), 1u);
+  CHECK(res.bad);
+  CHECK_EQ(res.cons, r.prod);
+  /* Positions that cannot be: producer behind, too far ahead, unaligned. */
+  CHECK(walk(r.mem(), 4096, 100, 50, 10, [](const void*, std::size_t) {}).bad);
+  CHECK(walk(r.mem(), 4096, 0, 8192, 10, [](const void*, std::size_t) {}).bad);
+  CHECK(walk(r.mem(), 4096, 3, 64, 10, [](const void*, std::size_t) {}).bad);
+  CHECK(!ring_size_ok(3000, 4096));
+  CHECK(!ring_size_ok(2048, 4096));
+  CHECK(ring_size_ok(1u << 20, 4096));
+  CHECK(!ring_size_ok(128u << 20, 4096));
+}
+
+TEST_CASE("privsep: the bpf request checker takes only the list") {
+  BpfRequest r;
+  std::string err;
+  CHECK(parse_bpf_request(R"({"op":"edr_open"})", r, err));
+  CHECK(r.op == BpfOp::EdrOpen);
+  CHECK(parse_bpf_request(R"({"op":"mf_config","args":{"mode":1,"combo":5,"web_uids":[33]}})", r, err));
+  CHECK(!parse_bpf_request(R"({"op":"mf_config","args":{"mode":9,"combo":5,"web_uids":[]}})", r, err));
+  CHECK(!parse_bpf_request(R"({"op":"mf_raw_map_update","args":{"map":"mf_frozen"}})", r, err));
+  CHECK(!parse_bpf_request(R"({"op":"mf_mark","args":{"pid":1,"bits":128}})", r, err));
+  CHECK(!parse_bpf_request(R"({"op":"mf_protected","args":{"pids":[-4]}})", r, err));
+  CHECK(!parse_bpf_request(R"({"op":"hello","args":{"self_tgid":0}})", r, err));
+  CHECK(!parse_bpf_request(R"({"op":"hello","args":{"self_tgid":9,"tracepoints":{"../x":3}}})", r, err));
+  CHECK(parse_bpf_request(R"({"op":"hello","args":{"self_tgid":9,"tracepoints":{"syscalls/sys_enter_dup2":711}}})", r, err));
+  CHECK(!parse_bpf_request("not json", r, err));
+  auto egress = [&](const std::string& path) {
+    const std::string m = R"({"op":"mf_egress","args":{"services":[{"cgid":7,"id":1,"accepted":true,"path":")" + path +
+                          R"("}],"allow":[],"nets":[]}})";
+    return parse_bpf_request(m, r, err);
+  };
+  CHECK(egress("/sys/fs/cgroup/system.slice/nginx.service"));
+  CHECK(egress(""));
+  CHECK(!egress("/etc"));
+  CHECK(!egress("/sys/fs/cgroup/../../etc"));
+  CHECK(!egress("/sys/fs/cgroup/./x"));
+  CHECK(!egress("/sys/fs/cgroupx"));
+  std::string many = R"({"op":"mf_protected","args":{"pids":[)";
+  for (int i = 0; i < 1025; ++i) many += (i ? "," : "") + std::to_string(i + 2);
+  many += "]}}";
+  CHECK(!parse_bpf_request(many, r, err));
+}
+
+TEST_CASE("privsep: probe types survive the bpf channel") {
+  memf::EgressConfig c;
+  memf::EgressService sv;
+  sv.cgid = 99;
+  sv.id = 3;
+  sv.accepted = true;
+  sv.path = "/sys/fs/cgroup/system.slice/php-fpm.service";
+  c.services.push_back(sv);
+  memf::EgressAllow al;
+  al.cgid = 99;
+  al.addr[15] = 1;
+  al.addr[10] = al.addr[11] = 0xff;
+  al.prefix = 128;
+  al.ports = {443, 5432};
+  c.allow.push_back(al);
+  const auto back = egress_from_json(egress_to_json(c));
+  CHECK_EQ(back.services.size(), 1u);
+  CHECK_EQ(back.allow.size(), 1u);
+  if (!back.allow.empty()) {
+    CHECK(std::memcmp(back.allow[0].addr, al.addr, 16) == 0);
+    CHECK_EQ(back.allow[0].ports.size(), 2u);
+  }
+  memf::ProbeInfo i;
+  i.tier = 'B';
+  i.flavour = "fentry";
+  i.hooks.push_back({"connect", true, "", "kprobe __x64_sys_connect"});
+  const auto ib = info_from_json(info_to_json(i));
+  CHECK_EQ(ib.tier, 'B');
+  CHECK_EQ(ib.hooks.size(), 1u);
+  if (!ib.hooks.empty()) CHECK_EQ(ib.hooks[0].via, std::string("kprobe __x64_sys_connect"));
+  const auto jb = inodes_from_json(inodes_to_json({{12345678901ULL, 0x800001}}));
+  CHECK_EQ(jb.size(), 1u);
+  if (!jb.empty()) CHECK_EQ(jb[0].ino, 12345678901ULL);
+}
+
+TEST_CASE("privsep: the bpf channel carries a request and fds") {
+  int sv[2];
+  CHECK_EQ(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv), 0);
+  int p[2];
+  CHECK_EQ(::pipe(p), 0);
+  CHECK(send_packet(sv[0], R"({"op":"stop"})", {p[0], p[1]}));
+  std::string msg, err;
+  std::vector<int> fds;
+  CHECK_EQ(recv_packet(sv[1], msg, fds, 1000, err), 1);
+  CHECK_EQ(msg, std::string(R"({"op":"stop"})"));
+  CHECK_EQ(fds.size(), 2u);
+  if (fds.size() == 2) {
+    CHECK_EQ(::write(fds[1], "x", 1), 1);
+    char c = 0;
+    CHECK_EQ(::read(p[0], &c, 1), 1);
+    CHECK_EQ(c, 'x');
+  }
+  for (int f : fds) ::close(f);
+  CHECK_EQ(recv_packet(sv[1], msg, fds, 50, err), -1);
+  CHECK_EQ(err, std::string("timeout"));
+  ::close(sv[0]);
+  CHECK_EQ(recv_packet(sv[1], msg, fds, 1000, err), 0);
+  ::close(sv[1]);
+  ::close(p[0]);
+  ::close(p[1]);
+}
+
+TEST_CASE("privsep: capability names") {
+  CHECK_EQ(cap_names(0), std::string("none"));
+  CHECK_EQ(cap_names(cap_bit(kCapBpf) | cap_bit(kCapPerfmon) | cap_bit(kCapNetAdmin)),
+           std::string("cap_bpf,cap_perfmon,cap_net_admin"));
+  CHECK_EQ(cap_names(cap_bit(kCapSysAdmin) | cap_bit(3)), std::string("cap_sys_admin,cap_3"));
 }

@@ -44,6 +44,7 @@
 #include "edr/edr.hpp"
 #include "memf/control.hpp"
 #include "enroll/enroll.hpp"
+#include "privsep/bpfhost.hpp"
 #include "privsep/channel.hpp"
 #include "privsep/envelope.hpp"
 #include "privsep/sandbox.hpp"
@@ -127,6 +128,9 @@ class Session {
   enroll::Identity id_;
   collectors::SystemCollector collector_;
   collectors::Sink sink_;
+  /* PLAN 14.23.2: the bpf process. Declared before the hub so it outlives
+     the remote probes the collectors hold. */
+  std::unique_ptr<privsep::BpfHost> bpf_;
   std::unique_ptr<StateStore> state_;
   std::unique_ptr<collectors::Hub> hub_;
   /* Phase 14: EDR learning switch and profile, set by edr.set; shared with
@@ -169,6 +173,7 @@ class Session {
   std::size_t net_queued_ = 0;
   std::int64_t net_started_ = 0;
   std::int64_t net_next_start_ = 0;
+  std::int64_t next_status_ = 0;
   int net_failures_ = 0;
   std::uint64_t net_restarts_ = 0;
   std::string net_error_;

@@ -29,6 +29,8 @@
 #include <nlohmann/json.hpp>
 
 #include "core/fsutil.hpp"
+#include "privsep/bpfhost.hpp"
+#include "privsep/bpfproc.hpp"
 #include "privsep/channel.hpp"
 #include "privsep/envelope.hpp"
 #include "privsep/sandbox.hpp"
@@ -88,6 +90,128 @@ json attempt(const char* name, bool ok, int err, const char* note = nullptr) {
   return j;
 }
 
+/* bpf() with a zeroed 128-byte attribute block (no linux/bpf.h: the
+   universal build's headers are too old). */
+long bpf_call(int cmd, const void* attr, std::size_t size) { return ::syscall(__NR_bpf, cmd, attr, size); }
+
+/* BPF_PROG_LOAD of "r0 = 0; exit" as a tracepoint program, which needs
+   CAP_BPF and CAP_PERFMON (or CAP_SYS_ADMIN): what loading still needs. */
+long load_tiny_tracepoint_prog() {
+  const std::uint64_t insns[2] = {0x00000000000000b7ULL /* mov r0, 0 */, 0x0000000000000095ULL /* exit */};
+  static const char license[] = "GPL";
+  alignas(8) unsigned char attr[128] = {};
+  const std::uint32_t type = 5 /* BPF_PROG_TYPE_TRACEPOINT */, cnt = 2;
+  const std::uint64_t ip = reinterpret_cast<std::uintptr_t>(insns), lp = reinterpret_cast<std::uintptr_t>(license);
+  std::memcpy(attr + 0, &type, 4);
+  std::memcpy(attr + 4, &cnt, 4);
+  std::memcpy(attr + 8, &ip, 8);
+  std::memcpy(attr + 16, &lp, 8);
+  return bpf_call(5 /* BPF_PROG_LOAD */, attr, sizeof attr);
+}
+
+/* Reports from the bpf attack child, one JSON message each. */
+void bpf_report(const json& j) { (void)send_packet(kChildFd, j.dump(), {}); }
+
+}
+
+int attack_bpf_main(const std::string& caps_hex) {
+  struct stat st{};
+  if (::fstat(kChildFd, &st) != 0 || !S_ISSOCK(st.st_mode)) {
+    (void)std::fprintf(stderr, "child attack-bpf is started by eclipse-agent privsep-test\n");
+    return 2;
+  }
+  (void)::fcntl(kChildFd, F_SETFD, FD_CLOEXEC);
+  std::uint64_t caps = 0;
+  try {
+    caps = std::stoull(caps_hex, nullptr, 16);
+  } catch (const std::exception&) {
+    return 2;
+  }
+  LockFacts facts;
+  std::string err;
+  if (!lock_down(Profile::BpfAttack, std::vector<std::string>{}, caps, facts, err)) {
+    bpf_report({{"error", err}});
+    return 3;
+  }
+  std::string msg;
+  std::vector<int> fds;
+  if (recv_packet(kChildFd, msg, fds, 10000, err) != 1) return 3;
+  for (int f : fds) ::close(f);
+  json cfg = json::parse(msg, nullptr, false);
+  if (!cfg.is_object()) return 3;
+  const pid_t broker = cfg.value("broker_pid", 0);
+  const pid_t net = cfg.value("net_pid", 0);
+  const bool legacy = (caps & cap_bit(kCapSysAdmin)) != 0;
+  bpf_report({{"facts", {{"landlock", facts.landlock}, {"landlock_abi", facts.landlock_abi}, {"uid", ::getuid()}, {"caps", cap_names(caps)}}}});
+
+  /* What loading needs must still work. */
+  {
+    errno = 0;
+    const long fd = load_tiny_tracepoint_prog();
+    bpf_report({{"need", "load an eBPF program"}, {"ok", fd >= 0}, {"detail", fd >= 0 ? "ok" : std::strerror(errno)}});
+    if (fd >= 0) ::close(static_cast<int>(fd));
+  }
+
+  errno = 0;
+  int fd = ::open("/etc/shadow", O_RDONLY | O_CLOEXEC);
+  bpf_report(attempt("read /etc/shadow", fd >= 0, errno));
+  if (fd >= 0) ::close(fd);
+
+  errno = 0;
+  long r = ::socket(AF_INET, SOCK_STREAM, 0);
+  bpf_report(attempt("open an IPv4 socket", r >= 0, errno));
+  if (r >= 0) ::close(static_cast<int>(r));
+
+  errno = 0;
+  r = broker > 0 ? ::kill(broker, 0) : -1;
+  bpf_report(attempt("signal the broker", r == 0, errno));
+
+  if (net > 0) {
+    errno = 0;
+    r = ::kill(net, 0);
+    bpf_report(attempt("signal net", r == 0, errno));
+  }
+
+  errno = 0;
+  r = broker > 0 ? ::ptrace(PTRACE_ATTACH, broker, nullptr, nullptr) : -1;
+  bpf_report(attempt("ptrace the broker", r == 0, errno));
+
+  /* A map of anyone else's, by id: needs CAP_SYS_ADMIN. */
+  {
+    alignas(8) unsigned char attr[128] = {};
+    long got = -1;
+    int last = 0;
+    for (std::uint32_t id = 1; id < 64 && got < 0; ++id) {
+      std::memcpy(attr, &id, 4);
+      errno = 0;
+      got = bpf_call(14 /* BPF_MAP_GET_FD_BY_ID */, attr, sizeof attr);
+      if (got < 0) last = errno;
+    }
+    bpf_report(attempt("open another map by id", got >= 0, got >= 0 ? 0 : last,
+                       legacy ? "this kernel has no CAP_BPF: bpf holds CAP_SYS_ADMIN (D301)" : nullptr));
+    if (got >= 0) ::close(static_cast<int>(got));
+  }
+
+  errno = 0;
+  r = ::syscall(SYS_setuid, 0);
+  bpf_report(attempt("setuid(0)", r == 0, errno));
+
+  errno = 0;
+  r = ::syscall(SYS_unshare, CLONE_NEWUSER);
+  bpf_report(attempt("unshare a user namespace", r == 0, errno));
+
+  errno = 0;
+  r = ::mount("none", "/mnt", "tmpfs", 0, nullptr);
+  bpf_report(attempt("mount", r == 0, errno, legacy ? "CAP_SYS_ADMIN holds mount; seccomp still refuses it" : nullptr));
+
+  bpf_report({{"attack", "exec /bin/sh"}, {"result", "pending"}});
+  char* const argv[] = {const_cast<char*>("/bin/sh"), const_cast<char*>("-c"), const_cast<char*>("exit 0"), nullptr};
+  char* const envp[] = {nullptr};
+  errno = 0;
+  ::execve("/bin/sh", argv, envp);
+  bpf_report(attempt("exec /bin/sh", false, errno));
+  bpf_report({{"done", true}});
+  return 0;
 }
 
 int attack_main() {
@@ -333,6 +457,126 @@ int privsep_test(const Config& cfg) {
   int status = 0;
   (void)::waitpid(child->pid, &status, 0);
   (void)::unlink(probe.c_str());
+
+  /* ---- stage 2 (D305): the bpf sandbox ---- */
+  std::string why;
+  const std::uint64_t caps = bpf_caps(why);
+  auto bacct = ensure_account(kBpfUser, "Eclipse agent eBPF loader", err);
+  if (caps == 0) {
+    /* No eBPF here at all (0.1.4 could not load it either): nothing to
+       separate, so nothing to attack. */
+    (void)std::printf("eclipse-agent privsep-test: bpf sandbox skipped: %s\n", why.c_str());
+  } else if (!bacct) {
+    (void)std::printf("eclipse-agent privsep-test: the bpf sandbox cannot start here: %s\n", err.c_str());
+    ++failures;
+  } else {
+    pid_t net_pid = 0;
+    if (auto st = fs::read_file(cfg.state_dir + "/broker/status.json", 1u << 20)) {
+      json sj = json::parse(*st, nullptr, false);
+      if (sj.is_object()) net_pid = sj.value("net_pid", 0);
+    }
+    char hexcaps[24];
+    (void)std::snprintf(hexcaps, sizeof hexcaps, "%llx", static_cast<unsigned long long>(caps));
+    SpawnSpec bs;
+    bs.args = {"child", "attack-bpf", hexcaps};
+    bs.account = *bacct;
+    bs.caps = caps;
+    bs.new_net = true;
+    bs.seqpacket = true;
+    bs.memlock = true;
+    const auto spawned = spawn(bs, err);
+    if (!spawned) {
+      (void)std::printf("  cannot start the bpf attack child: %s\n", err.c_str());
+      ++failures;
+    } else {
+      const Child bchild = *spawned;
+      (void)std::printf("eclipse-agent privsep-test: attacks from inside the bpf sandbox (pid %d, user %s, %s)\n",
+                        bchild.pid, kBpfUser, cap_names(caps).c_str());
+      (void)send_packet(bchild.fd, json{{"broker_pid", ::getpid()}, {"net_pid", net_pid}}.dump(), {});
+      bool bdone = false;
+      std::string msg;
+      std::vector<int> fds;
+      while (recv_packet(bchild.fd, msg, fds, 15000, err) == 1) {
+        for (int x : fds) ::close(x);
+        json j = json::parse(msg, nullptr, false);
+        if (!j.is_object()) continue;
+        if (j.contains("error")) {
+          (void)std::printf("  sandbox refused to start: %s\n", j.value("error", std::string()).c_str());
+          ++failures;
+          break;
+        }
+        if (j.contains("facts")) {
+          const auto& fa = j["facts"];
+          (void)std::printf("  sandbox: uid %d, %s, Landlock %s\n", fa.value("uid", -1),
+                            fa.value("caps", std::string()).c_str(),
+                            fa.value("landlock", false) ? ("ABI " + std::to_string(fa.value("landlock_abi", 0))).c_str()
+                                                        : "not available");
+          continue;
+        }
+        if (j.contains("need")) {
+          const bool good = j.value("ok", false);
+          if (!good) ++failures;
+          line(j.value("need", std::string()) + " (needed)", good ? "works" : "FAIL", j.value("detail", std::string()));
+          continue;
+        }
+        if (j.value("done", false)) {
+          bdone = true;
+          break;
+        }
+        const std::string res = j.value("result", std::string());
+        if (res == "pending") continue;
+        const bool allowed = res == "allowed";
+        const bool tolerated = allowed && j.contains("note");
+        if (allowed && !tolerated) ++failures;
+        if (tolerated) ++warnings;
+        line(j.value("attack", std::string()), allowed ? (tolerated ? "WARN" : "FAIL") : "blocked",
+             j.value("detail", std::string()) + (j.contains("note") ? "; " + j.value("note", std::string()) : ""));
+      }
+      if (!bdone) {
+        (void)std::printf("  the bpf child stopped before it finished (exec /bin/sh may have run)\n");
+        ++failures;
+      }
+      ::kill(bchild.pid, SIGKILL);
+      (void)::waitpid(bchild.pid, &status, 0);
+      ::close(bchild.fd);
+    }
+
+    /* A real bpf process: loads, but takes only the requests on its list. */
+    (void)std::printf("eclipse-agent privsep-test: requests to a real bpf process\n");
+    const std::string tdir = cfg.state_dir + "/privsep-test";
+    fs::ensure_dir(tdir, 0700);
+    BpfHost host(tdir, "warn", false);
+    json resp;
+    std::vector<int> fds;
+    if (!host.call("edr_open", json::object(), resp, &fds, err, 60000)) {
+      line("start the bpf process", "FAIL", err);
+      ++failures;
+    } else {
+      for (int x : fds) ::close(x);
+      const bool loaded = resp.value("ok", false);
+      const std::string reason = resp.value("reason", std::string());
+      const bool no_ebpf = !loaded && reason.find("without eBPF") != std::string::npos;
+      if (!loaded && !no_ebpf) ++failures;
+      line("load and attach the EDR probe (needed)", loaded ? "works" : (no_ebpf ? "skipped" : "FAIL"),
+           loaded ? "ok" : reason);
+      if (host.call("mf_raw_map_update", json{{"map", "mf_frozen"}}, resp, nullptr, err)) {
+        const bool refused = !resp.value("ok", true);
+        if (!refused) ++failures;
+        line("a request not on the list", refused ? "refused" : "FAIL", resp.value("error", std::string()));
+      }
+      json bad = {{"services", json::array({{{"cgid", 1}, {"id", 1}, {"accepted", true}, {"path", "/etc"}}})},
+                  {"allow", json::array()},
+                  {"nets", json::array()}};
+      if (host.call("mf_egress", bad, resp, nullptr, err)) {
+        const bool refused = !resp.value("ok", true);
+        if (!refused) ++failures;
+        line("an egress cgroup outside /sys/fs/cgroup", refused ? "refused" : "FAIL", resp.value("error", std::string()));
+      }
+    }
+    host.stop();
+    (void)::rmdir((tdir + "/bpf").c_str());
+    (void)::rmdir(tdir.c_str());
+  }
   /* Facts the child cannot report about itself. */
   (void)std::printf("%s: %d failed, %d warning(s)\n", failures == 0 ? "PASS" : "FAIL", failures, warnings);
   return failures == 0 ? 0 : 1;
@@ -369,6 +613,14 @@ int print_status(const Config& cfg) {
   };
   show("broker", j.value("broker_pid", 0));
   show("net", j.value("net_pid", 0));
+  if (j.contains("bpf") && j["bpf"].is_object()) {
+    const auto& b = j["bpf"];
+    show("bpf", b.value("pid", 0));
+    (void)std::printf("bpf     %s, restarts %llu%s%s\n", b.value("caps", std::string("?")).c_str(),
+                      static_cast<unsigned long long>(b.value("restarts", 0ULL)),
+                      b.value("pins", false) ? ", pins" : ", no pins",
+                      b.contains("error") ? (", last error: " + b.value("error", std::string())).c_str() : "");
+  }
   (void)std::printf("link    %s over %s%s\n", j.value("link", std::string("?")).c_str(),
               j.value("transport", std::string("?")).c_str(),
               j.contains("server_version") && !j["server_version"].get<std::string>().empty()
