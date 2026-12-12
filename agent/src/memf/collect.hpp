@@ -58,6 +58,10 @@ bool same_process(const std::string& proc_root, int pid, std::uint64_t start_tic
 /* Sends sig only when pid is still the process that started at start_ticks.
    Under /proc it holds a pidfd across the check and the signal (D170). */
 bool signal_checked(const std::string& proc_root, int pid, std::uint64_t start_ticks, int sig);
+/* The parent of a process; 0 when it cannot be read. */
+int parent_pid(const std::string& proc_root, int pid);
+/* True when the process named by pid and start_ticks is stopped (state T or t). */
+bool is_stopped(const std::string& proc_root, int pid, std::uint64_t start_ticks);
 
 /* {pid, comm, uid, exe} from the process up to kTreeDepth ancestors. */
 nlohmann::json process_tree(const std::string& proc_root, int pid);
@@ -101,6 +105,15 @@ class Ledger {
     int pid = 0;
     std::uint64_t start = 0; /* ticks */
     std::int64_t ts = 0;     /* wall ms */
+    /* owner_pid 0: a process the agent froze. Otherwise this is the parent
+       of the frozen child owner_pid (owner_start), which a wrapper such as
+       runuser stops when the child stops (PLAN 23e). */
+    int owner_pid = 0;
+    std::uint64_t owner_start = 0;
+    /* Wall ms after which the dead-man switch may resume this entry (D248):
+       freeze time + freeze deadline + deadman_grace_sec. 0 when the file
+       predates it; the switch then reads it as ts + 60 s + grace. */
+    std::int64_t until = 0;
   };
 
   explicit Ledger(std::string path) : path_(std::move(path)) {}
@@ -109,7 +122,16 @@ class Ledger {
   void load(bool& clean, std::vector<Entry>& stopped) const;
   /* Writes the current list with clean false (running). false on failure. */
   bool add(const Entry& e);
+  /* Removes the frozen process (not its parent entries). */
   bool remove(int pid, std::uint64_t start);
+  /* Removes the parent entries that belong to the frozen child. */
+  bool remove_owned(int pid, std::uint64_t start);
+  /* Replaces the whole list and writes it (clean when the list is empty).
+     Used by the dead-man switch, which works on the file rather than on a
+     running agent's list (D248). */
+  bool set_entries(const std::vector<Entry>& list);
+  /* True when any entry names this process. */
+  bool holds(int pid, std::uint64_t start) const;
   /* Marks a clean stop. */
   bool close_clean();
   /* Starts a run: empty list, clean false. */

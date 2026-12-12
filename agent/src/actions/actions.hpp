@@ -308,6 +308,7 @@ class Runner {
   nlohmann::json ssh_kill(const nlohmann::json& args, std::string& err);
   nlohmann::json tcp_kill(const nlohmann::json& args, std::string& err);
   nlohmann::json php_kill(const nlohmann::json& args, std::string& err);
+  nlohmann::json webshell_delete(const nlohmann::json& args, std::string& err);
   std::vector<std::string> own_peers();
   void event(const char* type, int severity, nlohmann::json fields, std::string raw);
 

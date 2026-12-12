@@ -118,13 +118,24 @@ clang-tidy, cppcheck, valgrind and the systemd unit checks. See
 Report vulnerabilities privately through GitHub's "Report a vulnerability"
 (Security tab). Do not open a public issue.
 
-The agent runs as root, because it loads eBPF, reads process memory and kills
-processes. Custom scripts run as the unprivileged `eclipse-script` user.
+The agent starts as root, because it loads eBPF, reads process memory and
+kills processes. The link to the server does not run as root: the root broker
+starts it as a separate process, user `eclipse-net`, with no capability,
+no-new-privs, a seccomp allowlist, Landlock where the kernel has it, and its
+own namespaces where the init system allows them. The broker holds no network
+socket and acts only on commands the server signed with its command key, so a
+taken-over network side cannot act on the host. `eclipse-agent status` shows
+both processes; `eclipse-agent privsep-test` runs attacks from inside the
+network sandbox and exits 0 only when all of them fail. Custom scripts run as
+the unprivileged `eclipse-script` user.
 
 ### Known limitations
 
-- **No privilege separation yet.** The agent stays root after start. A later
-  release moves the network side into an unprivileged helper.
+- **Privilege separation, first stage.** Only the network side is separated so
+  far. The collectors, the eBPF loaders and the emergency SSH server still run
+  in the root broker; later stages move them into their own unprivileged
+  processes (PLAN 14.23). The agent needs a server that signs commands: an
+  older server's host actions and setters are refused.
 - **Forensic bundle uploads restart after a reconnect.** A bundle cut off by a
   reconnect is sent again from the start. Nothing is lost; the bytes are sent
   twice.

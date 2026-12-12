@@ -126,6 +126,7 @@ stage_tree() {
   install -m 0644 "$p/mysql-setup.sql" "$p/postgres-setup.sql" "$dir/usr/share/eclipse-agent/"
   install -m 0644 "$p/eclipse-agent.service" "$dir/usr/lib/systemd/system/eclipse-agent.service"
   install -m 0644 "$p/eclipse-agent-reduced.service" "$dir/usr/share/eclipse-agent/eclipse-agent-reduced.service"
+  install -m 0644 "$p/eclipse-agent-deadman.service" "$p/eclipse-agent-deadman.timer" "$dir/usr/lib/systemd/system/"
   install -m 0755 "$p/eclipse-agent.openrc" "$dir/etc/init.d/eclipse-agent"
   copyright "$dir"
 }
@@ -218,6 +219,12 @@ EOF
     file_info: {mode: 0644}
   - src: $t/usr/share/eclipse-agent/eclipse-agent-reduced.service
     dst: /usr/share/eclipse-agent/eclipse-agent-reduced.service
+    file_info: {mode: 0644}
+  - src: $t/usr/lib/systemd/system/eclipse-agent-deadman.service
+    dst: /usr/lib/systemd/system/eclipse-agent-deadman.service
+    file_info: {mode: 0644}
+  - src: $t/usr/lib/systemd/system/eclipse-agent-deadman.timer
+    dst: /usr/lib/systemd/system/eclipse-agent-deadman.timer
     file_info: {mode: 0644}
 scripts:
   postinstall: $s/postinst

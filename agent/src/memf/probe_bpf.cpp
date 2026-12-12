@@ -18,7 +18,8 @@
  *     old, and resumes every process left stopped longer than
  *     freeze_max_ms + 50 ms. The kernel freezes only under a fresh lease.
  *   - pins (D176, partial): mf_frozen and suspicious_pids are pinned under
- *     /sys/fs/bpf/eclipse/memf/<hash of the object>, so a restarted agent
+ *     /sys/fs/bpf/eclipse/memf/<hash of the object> (seen as
+ *     /run/eclipse-agent/bpf/memf in the hardened unit, D259), so a restarted agent
  *     finds what the last one stopped and resumes it; directories of other
  *     builds are resumed and removed. Links are not pinned: they are
  *     attached again at every start.
@@ -84,6 +85,8 @@ constexpr const char* kLsmList = "/sys/kernel/security/lsm";
 constexpr const char* kMainHooks[] = {"mprotect", "mmap", "connect", "exec", "creds"};
 constexpr const char* kBpfFs = "/sys/fs/bpf";
 constexpr const char* kPinRoot = "/sys/fs/bpf/eclipse/memf";
+/* /sys/fs/bpf/eclipse as the hardened unit binds it (BindPaths, D259). */
+constexpr const char* kUnitPins = "/run/eclipse-agent/bpf";
 constexpr unsigned long kBpfFsMagic = 0xcafe4a11ul;
 constexpr const char* kPinned[] = {"mf_frozen", "suspicious_pids"};
 constexpr std::int64_t kHeartbeatMs = 3000;
@@ -431,6 +434,20 @@ class BpfProbe final : public Probe {
     return sync_map(fd, want);
   }
 
+  bool set_socket_exempt(const std::vector<SocketExempt>& entries) override {
+    const int fd = map_fd("mf_socket_exempt");
+    if (fd < 0) return false;
+    std::vector<std::pair<mf_exempt_key, std::uint8_t>> want;
+    for (const auto& s : entries) {
+      mf_exempt_key k{};
+      k.ino = s.ino;
+      k.dev = s.dev;
+      k.port = s.port;
+      want.emplace_back(k, 1);
+    }
+    return sync_map(fd, want);
+  }
+
   void set_freeze_max_ms(int ms) override { freeze_max_ms_.store(ms > 0 ? ms : 250); }
 
   void heartbeat() override { last_hb_ms_.store(static_cast<std::int64_t>(mono_ns() / 1000000ULL)); }
@@ -643,19 +660,30 @@ class BpfProbe final : public Probe {
   /* ---- pins (D176) ---- */
 
   void setup_pins() {
-    if (!is_bpffs(kBpfFs)) {
+    /*
+     * D259: under the hardened unit ProtectKernelTunables keeps /sys/fs/bpf
+     * read-only, and systemd lets no ReadWritePaths or BindPaths undo that.
+     * The unit binds only /sys/fs/bpf/eclipse to kUnitPins instead, so the
+     * agent pins there; run outside the unit it uses /sys/fs/bpf/eclipse.
+     */
+    std::string root;
+    if (is_bpffs(kUnitPins)) {
+      root = std::string(kUnitPins) + "/memf";
+    } else if (is_bpffs(kBpfFs)) {
+      ::mkdir("/sys/fs/bpf/eclipse", 0700);
+      root = kPinRoot;
+    } else {
       log::debug("memf: ", kBpfFs, " is not a bpf file system; nothing is pinned");
       return;
     }
-    ::mkdir("/sys/fs/bpf/eclipse", 0700);
-    ::mkdir(kPinRoot, 0700);
+    ::mkdir(root.c_str(), 0700);
     const std::string mine = object_hash();
     /* Directories of other builds: resume what they stopped, remove them. */
-    if (DIR* d = ::opendir(kPinRoot)) {
+    if (DIR* d = ::opendir(root.c_str())) {
       while (dirent* e = ::readdir(d)) {
         const std::string n = e->d_name;
         if (n == "." || n == ".." || n == mine || n.size() != 16) continue;
-        const std::string dir = std::string(kPinRoot) + "/" + n;
+        const std::string dir = root + "/" + n;
         const int fd = bpf_obj_get((dir + "/mf_frozen").c_str());
         if (fd >= 0) {
           std::lock_guard<std::mutex> lk(mu_);
@@ -667,7 +695,7 @@ class BpfProbe final : public Probe {
       }
       ::closedir(d);
     }
-    pin_dir_ = std::string(kPinRoot) + "/" + mine;
+    pin_dir_ = root + "/" + mine;
     if (::mkdir(pin_dir_.c_str(), 0700) != 0 && errno != EEXIST) {
       log::warn("memf: cannot create ", pin_dir_, ": ", std::strerror(errno));
       pin_dir_.clear();

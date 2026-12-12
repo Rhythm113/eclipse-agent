@@ -1034,6 +1034,10 @@ bool ScriptsCollector::start(Script& s, Sink& sink) {
       ++stage;
       if (::syscall(SYS_setresuid, uid, uid, uid) != 0) die(stage);
     }
+    /* No set-user-ID program or file capability lifts a script again: the
+       unit no longer sets NoNewPrivileges for the whole agent (PLAN 14.23
+       D287), so each child sets it for itself. */
+    (void)::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
     stage = 6;
     ::syscall(SYS_execveat, 3, "", argv.data(), envp.data(), AT_EMPTY_PATH);
     /* Kernels before 3.19 (CentOS 7) have no execveat: run the same checked

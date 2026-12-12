@@ -449,6 +449,17 @@ void Enforcer::expire(std::int64_t now_ms) {
   if (blocks_.size() != before) save();
 }
 
+void Enforcer::withdraw() {
+  const bool had = !blocks_.empty();
+  blocks_.clear();
+  if (fs::exists(nft_)) {
+    /* Deleting a table that is not there fails; that is the usual case. */
+    (void)proc::run_input({nft_, "-f", "-"}, "delete table inet eclipse_memf\n", kToolTimeoutMs);
+  }
+  save();
+  if (had) log::info("memforensics: enforce is withdrawn: the saved blocks are cleared");
+}
+
 json Enforcer::status(std::int64_t now_ms) const {
   std::size_t live = 0;
   for (const auto& b : blocks_)

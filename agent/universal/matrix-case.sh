@@ -266,6 +266,12 @@ unit_case() {
     say "unit: verify $u"
     systemd-analyze verify /tmp/u/eclipse-agent.service 2>&1 | grep -v 'Failed to .*bus\|Cannot add dependency\|ignoring: Read-only\|^$' | sed 's/^/    /' | head -n 40
   done
+  /* The dead-man switch pair (D248): the timer must find its service. */
+  for u in eclipse-agent-deadman.service eclipse-agent-deadman.timer; do
+    sed 's|^ExecStart=.*|ExecStart=/bin/true|' "/units/$u" >"/tmp/u/$u"
+  done
+  say "unit: verify dead-man switch"
+  systemd-analyze verify /tmp/u/eclipse-agent-deadman.service /tmp/u/eclipse-agent-deadman.timer 2>&1 | grep -v 'Failed to .*bus\|Cannot add dependency\|ignoring: Read-only\|^$' | sed 's/^/    /' | head -n 40
 }
 
 LOG=$(mktemp)

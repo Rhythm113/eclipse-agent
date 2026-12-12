@@ -141,6 +141,25 @@ bool signal_checked(const std::string& proc_root, int pid, std::uint64_t start_t
   return ::kill(pid, sig) == 0;
 }
 
+int parent_pid(const std::string& proc_root, int pid) {
+  if (pid <= 1) return 0;
+  auto t = fs::read_file(proc_path(proc_root, pid, "stat"), 4096);
+  if (!t) return 0;
+  Stat st;
+  if (!parse_stat(*t, st) || st.pid != pid) return 0;
+  return st.ppid;
+}
+
+bool is_stopped(const std::string& proc_root, int pid, std::uint64_t start_ticks) {
+  if (pid <= 1 || !start_ticks) return false;
+  auto t = fs::read_file(proc_path(proc_root, pid, "stat"), 4096);
+  if (!t) return false;
+  Stat st;
+  if (!parse_stat(*t, st) || st.pid != pid) return false;
+  if (st.state != 'T' && st.state != 't') return false;
+  return ticks_match(st.start_time, start_ticks);
+}
+
 nlohmann::json process_tree(const std::string& proc_root, int pid) {
   nlohmann::json out = nlohmann::json::array();
   for (int depth = 0; depth < collect_limits::kTreeDepth && pid > 0; ++depth) {
@@ -388,16 +407,25 @@ void Ledger::load(bool& clean, std::vector<Entry>& stopped) const {
       x.pid = e.value("pid", 0);
       x.start = e.value("start", std::uint64_t{0});
       x.ts = e.value("ts", std::int64_t{0});
+      x.owner_pid = e.value("owner_pid", 0);
+      x.owner_start = e.value("owner_start", std::uint64_t{0});
+      x.until = e.value("until", std::int64_t{0});
     } catch (...) {
       continue;
     }
-    if (x.pid > 1 && x.start) stopped.push_back(x);
+    if (x.pid > 1 && x.start && (!x.owner_pid || x.owner_start)) stopped.push_back(x);
   }
 }
 
 bool Ledger::save(bool clean) {
   nlohmann::json j = {{"clean", clean}, {"stopped", nlohmann::json::array()}};
-  for (const auto& e : entries_) j["stopped"].push_back({{"pid", e.pid}, {"start", e.start}, {"ts", e.ts}});
+  for (const auto& e : entries_)
+    j["stopped"].push_back({{"pid", e.pid},
+                            {"start", e.start},
+                            {"ts", e.ts},
+                            {"owner_pid", e.owner_pid},
+                            {"owner_start", e.owner_start},
+                            {"until", e.until}});
   try {
     fs::write_file_atomic(path_, j.dump(), 0600);
     return true;
@@ -413,16 +441,35 @@ bool Ledger::begin() {
 
 bool Ledger::add(const Entry& e) {
   for (const auto& x : entries_)
-    if (x.pid == e.pid && x.start == e.start) return save(false);
+    if (x.pid == e.pid && x.start == e.start && x.owner_pid == e.owner_pid && x.owner_start == e.owner_start)
+      return save(false);
   entries_.push_back(e);
   return save(false);
 }
 
 bool Ledger::remove(int pid, std::uint64_t start) {
   entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
-                                [&](const Entry& x) { return x.pid == pid && x.start == start; }),
+                                [&](const Entry& x) { return !x.owner_pid && x.pid == pid && x.start == start; }),
                  entries_.end());
   return save(false);
+}
+
+bool Ledger::remove_owned(int pid, std::uint64_t start) {
+  entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
+                                [&](const Entry& x) { return x.owner_pid == pid && x.owner_start == start; }),
+                 entries_.end());
+  return save(false);
+}
+
+bool Ledger::set_entries(const std::vector<Entry>& list) {
+  entries_ = list;
+  return save(entries_.empty());
+}
+
+bool Ledger::holds(int pid, std::uint64_t start) const {
+  for (const auto& x : entries_)
+    if (x.pid == pid && x.start == start) return true;
+  return false;
 }
 
 bool Ledger::close_clean() { return entries_.empty() ? save(true) : save(false); }

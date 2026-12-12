@@ -36,7 +36,7 @@
  *                                [--agent-only|--server-only]
  *                                [--agent-version V] [--yr-tgz PATH]
  *
- *   --version     package version (default 0.1.3)
+ *   --version     package version (default 0.1.4)
  *   --server-bin  linux/amd64 server binary (default build/eclipse)
  *   --out         output directory (default build/)
  *   --releases    Ubuntu releases to build the agent for
@@ -56,7 +56,7 @@
 HEADER
 set -euo pipefail
 
-VERSION=0.1.3
+VERSION=0.1.4
 AGENT_VERSION=
 SERVER_BIN=build/eclipse
 OUT=build
@@ -320,6 +320,9 @@ case "$1" in
     chmod 0600 /etc/eclipse-agent/agent.conf
     if ! getent passwd eclipse-script >/dev/null; then
       useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin --comment "Eclipse custom scripts" eclipse-script
+    fi
+    if ! getent passwd eclipse-net >/dev/null; then
+      useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin --comment "Eclipse agent network side" eclipse-net
     fi
     if [ -d /run/systemd/system ]; then
       systemctl daemon-reload >/dev/null 2>&1 || true

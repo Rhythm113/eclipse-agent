@@ -98,23 +98,33 @@ eclipse_nologin() {
 }
 
 : <<'NOTE'
-/* The unprivileged user custom scripts run as (SCRIPTS.md). useradd from
-   shadow on Debian, RHEL and SUSE; busybox addgroup and adduser on Alpine. */
+/* eclipse_system_user NAME COMMENT: a system user with its own group and
+   no login. useradd from shadow on Debian, RHEL and SUSE; busybox addgroup
+   and adduser on Alpine. */
 NOTE
-eclipse_script_user() {
-  id eclipse-script >/dev/null 2>&1 && return 0
+eclipse_system_user() {
+  id "$1" >/dev/null 2>&1 && return 0
   sh_=$(eclipse_nologin)
   if command -v useradd >/dev/null 2>&1; then
     useradd --system --user-group --home-dir /nonexistent --no-create-home \
-      --shell "$sh_" --comment "Eclipse custom scripts" eclipse-script >/dev/null 2>&1 || true
+      --shell "$sh_" --comment "$2" "$1" >/dev/null 2>&1 || true
   elif command -v adduser >/dev/null 2>&1; then
-    addgroup -S eclipse-script >/dev/null 2>&1 || true
-    adduser -S -D -H -h /nonexistent -s "$sh_" -G eclipse-script -g "Eclipse custom scripts" \
-      eclipse-script >/dev/null 2>&1 || true
+    addgroup -S "$1" >/dev/null 2>&1 || true
+    adduser -S -D -H -h /nonexistent -s "$sh_" -G "$1" -g "$2" "$1" >/dev/null 2>&1 || true
   fi
-  if ! id eclipse-script >/dev/null 2>&1; then
+  id "$1" >/dev/null 2>&1
+}
+
+: <<'NOTE'
+/* The users of the agent: eclipse-script for custom scripts (SCRIPTS.md)
+   and eclipse-net for the link (PLAN 14.23 D276; the agent also makes it
+   when it starts and it is missing). */
+NOTE
+eclipse_script_user() {
+  eclipse_system_user eclipse-script "Eclipse custom scripts" ||
     echo "eclipse-agent: could not create the user eclipse-script; custom scripts need it (SCRIPTS.md)" >&2
-  fi
+  eclipse_system_user eclipse-net "Eclipse agent network side" ||
+    echo "eclipse-agent: could not create the user eclipse-net; the agent tries again when it starts" >&2
 }
 
 eclipse_restart_if_running() {
@@ -136,6 +146,11 @@ eclipse_setup() {
   eclipse_pick_unit
   if eclipse_has_systemd; then
     systemctl daemon-reload >/dev/null 2>&1 || true
+    : <<'NOTE'
+/* The dead-man switch (D248). Harmless on a host with no freezes: each run
+   reads an empty ledger and returns. OpenRC hosts get no switch. */
+NOTE
+    systemctl enable --now eclipse-agent-deadman.timer >/dev/null 2>&1 || true
   fi
   if [ "$mode" = upgrade ]; then
     eclipse_restart_if_running
@@ -155,6 +170,14 @@ eclipse_setup() {
 eclipse_stop() {
   if eclipse_has_systemd; then
     systemctl disable --now eclipse-agent.service >/dev/null 2>&1 || true
+    : <<'NOTE'
+/* Removal only: the switch goes with the agent. A freeze still in the
+   ledger is not resumed by the package; say so rather than hide it (D248). */
+NOTE
+    if [ -s /var/lib/eclipse-agent/memforensics.json ] 2>/dev/null; then
+      echo "eclipse-agent: memory-forensics freezes may still be in /var/lib/eclipse-agent/memforensics.json; check them with ps (state T) and resume with kill -CONT PID" >&2
+    fi
+    systemctl disable --now eclipse-agent-deadman.timer >/dev/null 2>&1 || true
   elif eclipse_has_openrc && [ -x /etc/init.d/eclipse-agent ]; then
     /etc/init.d/eclipse-agent --ifstarted stop >/dev/null 2>&1 || true
     rc-update del eclipse-agent >/dev/null 2>&1 || true

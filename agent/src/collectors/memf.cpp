@@ -31,6 +31,7 @@
 #include "core/load.hpp"
 #include "core/log.hpp"
 #include "memf/bundle.hpp"
+#include "memf/deadman.hpp"
 #include "memf/procfs.hpp"
 #include "memf_events.h"
 
@@ -215,9 +216,9 @@ MemfCollector::~MemfCollector() {
   if (armed_) {
     /* Anything still in the ledger is resumed before saying clean. */
     for (const auto& e : std::vector<memf::Ledger::Entry>(ledger_.entries())) {
-      memf::signal_checked(proc_root_, e.pid, e.start, SIGCONT);
-      ledger_.remove(e.pid, e.start);
+      if (!e.owner_pid || memf::is_stopped(proc_root_, e.pid, e.start)) memf::signal_checked(proc_root_, e.pid, e.start, SIGCONT);
     }
+    ledger_.begin(); /* clears the list */
     ledger_.close_clean();
   }
 }
@@ -241,15 +242,19 @@ int MemfCollector::fd() const {
   return sk_.mcast;
 }
 
+bool MemfCollector::enforce_withdrawn() const { return !memf::kAutoEnforce && mode_ == MF_MODE_ENFORCE; }
+
 std::uint32_t MemfCollector::effective_mode() const {
-  if (mode_ == MF_MODE_ENFORCE && load::memf_shadow()) return MF_MODE_SHADOW;
+  /* D234: until the approval flow exists, enforce runs as shadow, in the
+     kernel too. The heavy-load rule (D158) only matters when enforce is on. */
+  if (mode_ == MF_MODE_ENFORCE && (!memf::kAutoEnforce || load::memf_shadow())) return MF_MODE_SHADOW;
   return mode_;
 }
 
 void MemfCollector::apply_mode() {
   const std::uint32_t eff = effective_mode();
   const bool was = load_shadow_;
-  load_shadow_ = mode_ == MF_MODE_ENFORCE && eff != MF_MODE_ENFORCE;
+  load_shadow_ = memf::kAutoEnforce && mode_ == MF_MODE_ENFORCE && eff != MF_MODE_ENFORCE;
   if (load_shadow_ != was) {
     if (load_shadow_)
       log::warn("memforensics: heavy load: enforce behaves as shadow (", load::reason(), ")");
@@ -281,13 +286,16 @@ bool MemfCollector::apply_control(std::int64_t wall_ms) {
   bool changed = false;
   if (m != mode_) {
     log::info("memforensics: mode ", mode_name(mode_), " -> ", mode_name(m), s.mode ? " (set by the server)" : " (agent.conf)");
-    if (armed_ && m == MF_MODE_ENFORCE) {
+    if (m == MF_MODE_ENFORCE && !memf::kAutoEnforce)
+      log::warn("memforensics: enforce is withdrawn (PLAN 14.18, D234): it runs as shadow until the approval flow ships");
+    if (armed_ && m == MF_MODE_ENFORCE && memf::kAutoEnforce) {
       enforcer_.configure(opt_);
       enforcer_.load(wall_ms);
     }
     mode_ = m;
     changed = true;
   }
+  mode_source_ = s.mode ? "server (memf-control.json)" : "agent.conf";
   auto eg = s.egress ? *s.egress : base_egress_;
   if (eg != opt_.egress_allow) {
     log::info("memforensics: egress allowlist now ", eg.size(), " line(s)", s.egress ? " (set by the server)" : " (agent.conf)");
@@ -319,7 +327,14 @@ void MemfCollector::start(std::int64_t wall_ms, Sink& sink) {
 
   recover(wall_ms, sink);
   enforcer_.configure(opt_);
-  if (mode_ == MF_MODE_ENFORCE) enforcer_.load(wall_ms);
+  if (memf::kAutoEnforce && mode_ == MF_MODE_ENFORCE) {
+    enforcer_.load(wall_ms);
+  } else {
+    /* D234: nothing stays blocked while enforce is withdrawn. */
+    enforcer_.withdraw();
+  }
+  log::info("memforensics: mode ", mode_name(mode_), " (", mode_source_, "), effective ", mode_name(effective_mode()),
+            enforce_withdrawn() ? "; enforce withdrawn (D234): no automatic block or kill" : "");
   if (auto t = fs::read_file(proc_root_ + "/sys/kernel/unprivileged_bpf_disabled", 64)) {
     std::uint64_t n = 0;
     if (parse_u64(fs::trim(*t), n)) unpriv_bpf_ = static_cast<int>(n);
@@ -329,6 +344,8 @@ void MemfCollector::start(std::int64_t wall_ms, Sink& sink) {
   if (probe_) {
     info_ = probe_->info();
     probe_->set_freeze_max_ms(opt_.freeze_max_ms);
+    /* The sshd exemption (PLAN 23d) is in place before enforce can start. */
+    refresh_socket_exempt(wall_ms);
     apply_mode();
     refresh_jit(wall_ms);
     log::info("memforensics: tier ", std::string(1, info_.tier), " (", info_.flavour, ")");
@@ -340,13 +357,49 @@ void MemfCollector::start(std::int64_t wall_ms, Sink& sink) {
   refresh_protected(wall_ms);
 }
 
+void MemfCollector::freeze_record(int pid, std::uint64_t start, std::int64_t wall_ms) {
+  /* D248: the dead-man switch may resume the entry after its deadline and the grace. */
+  const std::int64_t until = wall_ms + opt_.freeze_max_ms + 1000LL * opt_.deadman_grace_sec;
+  ledger_.add({pid, start, wall_ms, 0, 0, until});
+  /* PLAN 23e: a wrapper that ran the child (runuser, su) stops itself when
+     the child stops and stays stopped after the child resumes. Its entry
+     lets a crash, or unledger_child, resume it. */
+  const int pp = memf::parent_pid(proc_root_, pid);
+  if (pp <= 1 || pp == ::getpid()) return;
+  const std::uint64_t ps = memf::proc_start(proc_root_, pp);
+  if (ps) ledger_.add({pp, ps, wall_ms, pid, start, until});
+}
+
+void MemfCollector::unledger_child(int pid, std::uint64_t start) {
+  std::vector<memf::Ledger::Entry> parents;
+  for (const auto& e : ledger_.entries())
+    if (e.owner_pid == pid && e.owner_start == start) parents.push_back(e);
+  /* Resume the parents first, so a crash in between leaves them recorded. */
+  for (const auto& p : parents) {
+    bool wanted = false;
+    for (const auto& e : ledger_.entries())
+      if (e.pid == p.pid && e.start == p.start && !(e.owner_pid == pid && e.owner_start == start)) wanted = true;
+    if (!wanted && memf::is_stopped(proc_root_, p.pid, p.start)) memf::signal_checked(proc_root_, p.pid, p.start, SIGCONT);
+  }
+  ledger_.remove(pid, start);
+  ledger_.remove_owned(pid, start);
+}
+
 void MemfCollector::recover(std::int64_t wall_ms, Sink& sink) {
   bool clean = true;
   std::vector<memf::Ledger::Entry> stopped;
   ledger_.load(clean, stopped);
   unclean_stop_ = !clean;
-  nlohmann::json resumed = nlohmann::json::array(), gone = nlohmann::json::array();
+  nlohmann::json resumed = nlohmann::json::array(), gone = nlohmann::json::array(), parents = nlohmann::json::array();
   for (const auto& e : stopped) {
+    if (e.owner_pid) {
+      /* A parent a frozen child's wrapper stopped. Only a stopped one is resumed. */
+      if (memf::is_stopped(proc_root_, e.pid, e.start) && memf::signal_checked(proc_root_, e.pid, e.start, SIGCONT)) {
+        parents.push_back(e.pid);
+        ++counts_.recovered;
+      }
+      continue;
+    }
     if (memf::signal_checked(proc_root_, e.pid, e.start, SIGCONT)) {
       resumed.push_back(e.pid);
       ++counts_.recovered;
@@ -354,14 +407,28 @@ void MemfCollector::recover(std::int64_t wall_ms, Sink& sink) {
       gone.push_back(e.pid);
     }
   }
+  /* D248: releases the dead-man switch made while the agent was down. */
+  const nlohmann::json released = memf::take_deadman_log(state_dir_);
   if (!ledger_.begin()) log::warn("memforensics: cannot write the ledger");
+  if (!released.empty()) {
+    Event dm;
+    dm.ts = wall_ms;
+    dm.category = "memforensics";
+    dm.type = "memf.deadman";
+    dm.severity = 5;
+    dm.fields = {{"count", released.size()}, {"entries", released}};
+    dm.raw = "memory forensics: the dead-man switch resumed " + std::to_string(released.size()) +
+             " process(es) while the agent was down (the agent had stopped heartbeating)";
+    log::warn(dm.raw);
+    sink.event(std::move(dm));
+  }
   if (clean && stopped.empty()) return;
   Event ev;
   ev.ts = wall_ms;
   ev.category = "memforensics";
   ev.type = "memf.recovery";
   ev.severity = 5;
-  ev.fields = {{"unclean_stop", !clean}, {"resumed", resumed}, {"gone", gone}};
+  ev.fields = {{"unclean_stop", !clean}, {"resumed", resumed}, {"gone", gone}, {"parents", parents}};
   ev.raw = std::string("memory forensics: the last run ") + (clean ? "stopped cleanly" : "did not stop cleanly") +
            "; resumed " + std::to_string(resumed.size()) + " process(es) it had stopped";
   log::warn(ev.raw);
@@ -395,11 +462,42 @@ void MemfCollector::refresh_jit(std::int64_t wall_ms) {
   jit_ino_ = std::move(ino);
 }
 
+/* PLAN 23d: the S3 exemptions. Each program is re-stated like refresh_jit,
+   so an upgraded binary (a new inode) keeps its exemption within
+   kJitRefreshMs. A missing program drops out, which is the safe direction:
+   its sockets are then reported again. */
+void MemfCollector::refresh_socket_exempt(std::int64_t wall_ms) {
+  sx_at_ = wall_ms;
+  if (!probe_) return;
+  std::vector<memf::SocketExempt> want;
+  for (const auto& [path, ports] : opt_.socket_exempt) {
+    struct stat st {};
+    if (::stat(path.c_str(), &st) != 0) continue;
+    for (const auto port : ports) {
+      memf::SocketExempt s;
+      s.ino = st.st_ino;
+      s.dev = kdev(st.st_dev);
+      s.port = port;
+      want.push_back(s);
+    }
+  }
+  std::sort(want.begin(), want.end());
+  want.erase(std::unique(want.begin(), want.end()), want.end());
+  if (want == socket_exempt_) return;
+  if (!probe_->set_socket_exempt(want)) {
+    log::warn("memforensics: cannot write the socket exemptions");
+    return;
+  }
+  socket_exempt_ = std::move(want);
+}
+
 void MemfCollector::refresh_protected(std::int64_t wall_ms) {
   protect_at_ = wall_ms;
   std::set<std::uint32_t> want{1, static_cast<std::uint32_t>(::getpid())};
   std::vector<std::pair<std::uint64_t, std::uint32_t>> kt;
-  if (!opt_.protected_names.empty() || !kill_threaded_names_.empty()) {
+  {
+    /* D228 / PLAN 14.19 stage 2: the auth-chain programs are protected by
+       name, always, on top of the configured list. */
     if (DIR* d = ::opendir(proc_root_.c_str())) {
       while (auto* ent = ::readdir(d)) {
         std::uint64_t n = 0;
@@ -409,6 +507,7 @@ void MemfCollector::refresh_protected(std::int64_t wall_ms) {
         if (auto t = fs::read_file(proc_file(proc_root_, pid, "comm"), 256)) comm = fs::trim(*t);
         const std::string exe = base_of(strip_deleted(read_link(proc_file(proc_root_, pid, "exe"))));
         if (want.size() < L::kMaxProtected) {
+          if (memf::auth_chain_name(comm)) want.insert(pid);
           for (const auto& name : opt_.protected_names) {
             if (name == comm || (!exe.empty() && name == exe)) {
               want.insert(pid);
@@ -819,7 +918,10 @@ void MemfCollector::handle_hit(memf::Hit h, char tier, std::int64_t wall_ms, Sin
   const bool is_out = memf::outbound(h) || h.hook == MF_HOOK_EGRESS;
   const memf::Verdict v = memf::judge(h.signals, h.prior, h.flags, is_out);
   const bool kernel_acts = (h.flags & MF_F_ACT) != 0;
-  const bool acts = v.act || kernel_acts;
+  /* D229 / PLAN 14.19 stage 2: an allowed JIT runtime is alert-only; it is
+     never frozen, killed or blocked, whatever the signals say. */
+  const bool jit = (h.flags & MF_F_JIT) != 0;
+  const bool acts = (v.act || kernel_acts) && !jit;
   if (!h.signals && !acts) return; /* the candidates were fine */
   if (!acts && !rate_ok(h, wall_ms)) {
     /* D175: the same program and signals again; one summary a minute. */
@@ -832,7 +934,10 @@ void MemfCollector::handle_hit(memf::Hit h, char tier, std::int64_t wall_ms, Sin
   const int lvl = load::level();
   const bool collect_ok = lvl < 3; /* PLAN 14.13: level 3 keeps no bundles */
   const bool kernel_frozen = (h.flags & MF_F_FROZEN) != 0;
-  const bool prot = (h.flags & MF_F_PROTECTED) || is_protected(h.pid);
+  /* D228: the auth chain (the pid or an ancestor is sshd, sudo, su, ...) is
+     never frozen, killed or blocked. The alert still goes out. */
+  const bool auth = memf::in_auth_chain(proc_root_, static_cast<int>(h.pid));
+  const bool prot = (h.flags & MF_F_PROTECTED) || is_protected(h.pid) || auth;
   bool storm = (h.flags & MF_F_STORM) != 0;
   std::uint64_t start =
       h.start_time ? memf::ns_to_ticks(h.start_time, hz_) : memf::proc_start(proc_root_, static_cast<int>(h.pid));
@@ -853,16 +958,16 @@ void MemfCollector::handle_hit(memf::Hit h, char tier, std::int64_t wall_ms, Sin
       start) {
     if (!kernel_acts && v.combo && !v.high && !take_budget(wall_ms)) storm = true;
     if (!storm) {
-      ledger_.add({static_cast<int>(h.pid), start, wall_ms});
+      freeze_record(static_cast<int>(h.pid), start, wall_ms);
       if (memf::signal_checked(proc_root_, static_cast<int>(h.pid), start, SIGSTOP)) {
         agent_frozen = true;
         freeze_at = mono_now_ms();
       } else {
-        ledger_.remove(static_cast<int>(h.pid), start);
+        unledger_child(static_cast<int>(h.pid), start);
       }
     }
   }
-  if (kernel_frozen && start) ledger_.add({static_cast<int>(h.pid), start, wall_ms});
+  if (kernel_frozen && start) freeze_record(static_cast<int>(h.pid), start, wall_ms);
   const bool frozen = kernel_frozen || agent_frozen;
   if (kernel_frozen && !freeze_at) freeze_at = static_cast<std::int64_t>(h.ts / 1000000);
 
@@ -874,7 +979,7 @@ void MemfCollector::handle_hit(memf::Hit h, char tier, std::int64_t wall_ms, Sin
       ++counts_.storm_suppressed;
       if (frozen && start) {
         memf::signal_checked(proc_root_, static_cast<int>(h.pid), start, SIGCONT);
-        ledger_.remove(static_cast<int>(h.pid), start);
+        unledger_child(static_cast<int>(h.pid), start);
       }
       if (kernel_frozen && probe_) probe_->unfreeze(h.pid);
       return;
@@ -919,7 +1024,7 @@ void MemfCollector::handle_hit(memf::Hit h, char tier, std::int64_t wall_ms, Sin
     memf::signal_checked(proc_root_, static_cast<int>(h.pid), start, SIGCONT);
     if (kernel_frozen && probe_) probe_->unfreeze(h.pid);
     frozen_ms = mono_now_ms() - freeze_at;
-    ledger_.remove(static_cast<int>(h.pid), start);
+    unledger_child(static_cast<int>(h.pid), start);
   };
   if (frozen && mono_now_ms() >= deadline) {
     deadline_hit = true;
@@ -962,7 +1067,7 @@ void MemfCollector::handle_hit(memf::Hit h, char tier, std::int64_t wall_ms, Sin
   }
 
   std::optional<nlohmann::json> enforced;
-  if (eff == MF_MODE_ENFORCE && acts && !storm && start) {
+  if (memf::kAutoEnforce && eff == MF_MODE_ENFORCE && acts && !storm && start) {
     memf::EnforceRequest er;
     er.hit = h;
     er.start_ticks = start;
@@ -996,6 +1101,8 @@ void MemfCollector::handle_hit(memf::Hit h, char tier, std::int64_t wall_ms, Sin
   f["frozen"] = kernel_frozen ? "kernel" : agent_frozen ? "agent" : "no";
   if (frozen) f["frozen_ms"] = frozen_ms;
   f["protected"] = prot;
+  f["auth_chain"] = auth;
+  if (jit) f["alert_only"] = "jit";
   f["deadline_hit"] = deadline_hit;
   f["start_ticks"] = start;
   f["alive"] = alive;
@@ -1004,6 +1111,10 @@ void MemfCollector::handle_hit(memf::Hit h, char tier, std::int64_t wall_ms, Sin
   if (load_shadow_) {
     f["load_shadow"] = true;
     f["configured_mode"] = "enforce";
+  }
+  if (enforce_withdrawn()) { /* D234: the event says enforce is configured but withdrawn */
+    f["configured_mode"] = "enforce";
+    f["enforce_withdrawn"] = true;
   }
   if (lvl) f["load_level"] = lvl;
   if (col) {
@@ -1046,7 +1157,11 @@ void MemfCollector::handle_hit(memf::Hit h, char tier, std::int64_t wall_ms, Sin
     raw += "; frozen by the kernel for " + std::to_string(frozen_ms) + " ms";
   else if (agent_frozen)
     raw += "; frozen by the agent for " + std::to_string(frozen_ms) + " ms";
-  if (prot) raw += "; protected process, not frozen";
+  if (auth)
+    raw += "; auth chain (sshd, sudo, su, login), not frozen";
+  else if (prot)
+    raw += "; protected process, not frozen";
+  if (jit) raw += "; allowed JIT runtime, alert only";
   if (storm) raw += "; over the per-minute action limit, not frozen";
   if (enforced) {
     const auto& e = *enforced;
@@ -1140,7 +1255,7 @@ void MemfCollector::housekeeping(std::int64_t wall_ms, Sink& sink) {
   for (const auto& r : probe_->take_resumed()) {
     ++counts_.watchdog;
     for (const auto& e : std::vector<memf::Ledger::Entry>(ledger_.entries()))
-      if (e.pid == static_cast<int>(r.pid)) ledger_.remove(e.pid, e.start);
+      if (!e.owner_pid && e.pid == static_cast<int>(r.pid)) unledger_child(e.pid, e.start);
     Event ev;
     ev.ts = wall_ms;
     ev.category = "memforensics";
@@ -1187,6 +1302,7 @@ void MemfCollector::housekeeping(std::int64_t wall_ms, Sink& sink) {
   }
 
   if (wall_ms - jit_at_ >= L::kJitRefreshMs) refresh_jit(wall_ms);
+  if (wall_ms - sx_at_ >= L::kJitRefreshMs) refresh_socket_exempt(wall_ms);
   if (wall_ms - egress_at_ >= L::kEgressRefreshMs) refresh_egress(wall_ms);
 }
 
@@ -1388,6 +1504,12 @@ void MemfCollector::tick(std::int64_t wall_ms, Sink& sink) {
     publish(sink, false);
     return;
   }
+  /* D248: the dead-man switch releases the freezes once this stops being written. */
+  if (armed_ && wall_ms - heartbeat_at_ >= memf::kHeartbeatEveryMs) {
+    heartbeat_at_ = wall_ms;
+    if (!memf::write_heartbeat(memf::heartbeat_file(state_dir_), wall_ms))
+      log::warn("memforensics: cannot write the heartbeat file");
+  }
   if (wall_ms - protect_at_ >= L::kProtectRefreshMs) refresh_protected(wall_ms);
   housekeeping(wall_ms, sink);
   if (!probe_) {
@@ -1431,6 +1553,8 @@ void MemfCollector::publish(Sink& sink, bool notify) {
   nlohmann::json s;
   s["mode"] = mode_name(effective_mode());
   s["configured_mode"] = opt_.mode;
+  s["enforce_withdrawn"] = enforce_withdrawn();
+  s["mode_source"] = mode_source_;
   if (control_) s["control"] = control_->status();
   if (mode_ == MF_MODE_OFF) {
     s["tier"] = nullptr;

@@ -402,6 +402,88 @@ TEST_CASE("actions: ending a PHP session") {
   CHECK(err.find("php-apache") != std::string::npos);
 }
 
+TEST_CASE("actions: removing a web shell") {
+  /* sha256("abc") */
+  const std::string abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+  const auto root = temp_dir();
+  ::mkdir((root + "/www").c_str(), 0755);
+  ::mkdir((root + "/www/real").c_str(), 0755);
+  write(root + "/www/shell.php", "abc");
+  write(root + "/www/other.php", "xyz");
+  write(root + "/www/notes.txt", "abc");
+  write(root + "/www/real/x.php", "abc");
+  CHECK_EQ(::symlink("shell.php", (root + "/www/link.php").c_str()), 0);
+  CHECK_EQ(::symlink("real", (root + "/www/evil").c_str()), 0);
+  Options o;
+  o.state_dir = root;
+  o.host_root = root;
+  o.mode = "php-nginx";
+  o.web.webroot = "/www";
+  collectors::Sink sink;
+  Runner r(o, sink);
+  std::string err;
+
+  r.run("webshell.delete", {{"path", "/www/other.php"}, {"sha256", abc}, {"by", "admin"}}, err);
+  CHECK(err.find("changed since the alert") != std::string::npos);
+  CHECK(fs::exists(root + "/www/other.php"));
+
+  err.clear();
+  r.run("webshell.delete", {{"path", "/www/shell.php"}, {"sha256", abc}, {"by", "admin"}}, err);
+  CHECK(err.empty());
+  CHECK(!fs::exists(root + "/www/shell.php"));
+  bool seen = false;
+  for (const auto& e : drain(sink)) {
+    if (e.type == "action.webshell.delete") {
+      seen = true;
+      CHECK_EQ(e.category, std::string("action"));
+      CHECK_EQ(e.fields["by"].get<std::string>(), std::string("admin"));
+    }
+  }
+  CHECK(seen);
+
+  err.clear();
+  r.run("webshell.delete", {{"path", "/www/notes.txt"}, {"sha256", abc}}, err);
+  CHECK(err.find("only script files") != std::string::npos);
+  CHECK(fs::exists(root + "/www/notes.txt"));
+
+  err.clear();
+  r.run("webshell.delete", {{"path", "/etc/shell.php"}, {"sha256", abc}}, err);
+  CHECK(err.find("not under the web root") != std::string::npos);
+
+  err.clear();
+  r.run("webshell.delete", {{"path", "/www/../real/x.php"}, {"sha256", abc}}, err);
+  CHECK(err.find("not allowed") != std::string::npos);
+  CHECK(fs::exists(root + "/www/real/x.php"));
+
+  err.clear();
+  r.run("webshell.delete", {{"path", "/www/link.php"}, {"sha256", abc}}, err);
+  CHECK(err.find("not a regular file") != std::string::npos);
+  struct stat lst {};
+  CHECK(::lstat((root + "/www/link.php").c_str(), &lst) == 0);
+  CHECK(fs::exists(root + "/www/shell.php") == false);
+
+  err.clear();
+  r.run("webshell.delete", {{"path", "/www/evil/x.php"}, {"sha256", abc}}, err);
+  CHECK(err.find("on the way to the file") != std::string::npos);
+  CHECK(fs::exists(root + "/www/real/x.php"));
+
+  err.clear();
+  r.run("webshell.delete", {{"path", "/www/missing.php"}, {"sha256", abc}}, err);
+  CHECK(!err.empty());
+
+  err.clear();
+  r.run("webshell.delete", {{"path", "/www/other.php"}, {"sha256", "ABC"}}, err);
+  CHECK_EQ(err, std::string("path and sha256 are required"));
+
+  Options none = o;
+  none.mode = "none";
+  Runner n(none, sink);
+  err.clear();
+  n.run("webshell.delete", {{"path", "/www/other.php"}, {"sha256", abc}}, err);
+  CHECK(err.find("web modes") != std::string::npos);
+  CHECK(fs::exists(root + "/www/other.php"));
+}
+
 TEST_CASE("actions: argument checks and the queue") {
   const auto root = temp_dir();
   Options o;

@@ -13,8 +13,10 @@
 #include <arpa/inet.h>
 #include <poll.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -26,6 +28,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -35,12 +39,21 @@
 #include "core/load.hpp"
 #include "memf/bundle.hpp"
 #include "memf/collect.hpp"
+#include "memf/deadman.hpp"
 #include "memf/engine.hpp"
 #include "memf/enforce.hpp"
 #include "memf/probe.hpp"
 #include "memf/procfs.hpp"
 #include "memf/scanner.hpp"
 #include "memf_events.h"
+
+#if defined(ECLIPSE_HAVE_EDR)
+#include <bpf/libbpf.h>
+#if __has_include(<bpf/libbpf_version.h>)
+#include <bpf/libbpf_version.h>
+#endif
+#include "memf_bpf_object.hpp"
+#endif
 
 using namespace eclipse;
 using namespace eclipse::collectors;
@@ -121,6 +134,8 @@ class FakeProbe : public memf::Probe {
     std::uint32_t mode = 0, combo = 0;
     std::vector<std::uint32_t> web, protected_pids, marks;
     std::size_t jit = 0;
+    std::vector<memf::SocketExempt> sx; /* the last set_socket_exempt (PLAN 23d) */
+    std::size_t sx_calls = 0;
   };
   explicit FakeProbe(Seen* seen) : seen_(seen) {}
   int fd() const override { return -1; }
@@ -140,6 +155,11 @@ class FakeProbe : public memf::Probe {
   }
   bool set_jit(const std::vector<memf::JitInode>& inodes) override {
     seen_->jit = inodes.size();
+    return true;
+  }
+  bool set_socket_exempt(const std::vector<memf::SocketExempt>& entries) override {
+    seen_->sx = entries;
+    ++seen_->sx_calls;
     return true;
   }
   bool mark(std::uint32_t pid, std::uint32_t bits) override {
@@ -618,6 +638,280 @@ TEST_CASE("memf ledger") {
   std::filesystem::remove_all(dir);
 }
 
+/* PLAN 23e: the parent of a frozen child is recorded with the child as its
+   owner. remove() drops only the child; remove_owned() drops its parents. */
+TEST_CASE("memf ledger tracks the parents of frozen children") {
+  const std::string dir = temp_dir();
+  const std::string path = dir + "/memforensics.json";
+  bool clean = false;
+  std::vector<memf::Ledger::Entry> stopped;
+  memf::Ledger l(path);
+  CHECK(l.begin());
+  CHECK(l.add({100, 500, 1}));
+  CHECK(l.add({50, 300, 1, 100, 500}));
+  CHECK(l.add({50, 300, 1, 100, 500})); /* the same entry again */
+  CHECK_EQ(l.entries().size(), 2u);
+  CHECK(l.holds(50, 300));
+  CHECK(!l.holds(7, 7));
+
+  memf::Ledger back(path);
+  back.load(clean, stopped);
+  CHECK(!clean);
+  CHECK_EQ(stopped.size(), 2u);
+  if (stopped.size() == 2) {
+    CHECK_EQ(stopped[1].pid, 50);
+    CHECK_EQ(stopped[1].owner_pid, 100);
+    CHECK_EQ(stopped[1].owner_start, 500u);
+  }
+
+  CHECK(l.remove(50, 300)); /* a parent entry is not removed as a child */
+  CHECK_EQ(l.entries().size(), 2u);
+  CHECK(l.remove(100, 500));
+  CHECK_EQ(l.entries().size(), 1u);
+  CHECK(l.remove_owned(100, 500));
+  CHECK(l.entries().empty());
+  CHECK(l.close_clean());
+  back.load(clean, stopped);
+  CHECK(clean && stopped.empty());
+  std::filesystem::remove_all(dir);
+}
+
+/* PLAN 14.19 D248: the dead-man switch. Each test drives run_deadman with a
+   fake clock and a state directory; the frozen processes are real children,
+   stopped with SIGSTOP, so the pid and start-time checks run for real. */
+namespace {
+
+constexpr std::int64_t kDeadBase = 1700000000000;
+
+memf::Ledger::Entry dm_child(pid_t pid, std::int64_t until, std::int64_t ts = kDeadBase) {
+  return {pid, memf::proc_start("/proc", pid), ts, 0, 0, until};
+}
+
+memf::Ledger::Entry dm_parent(pid_t pid, pid_t child, std::int64_t until, std::int64_t ts = kDeadBase) {
+  return {pid, memf::proc_start("/proc", pid), ts, child, memf::proc_start("/proc", child), until};
+}
+
+bool dm_write_ledger(const std::string& dir, const std::vector<memf::Ledger::Entry>& list) {
+  memf::Ledger l(memf::ledger_file(dir));
+  return l.set_entries(list);
+}
+
+memf::DeadmanInput dm_input(const std::string& dir, std::int64_t now) {
+  memf::DeadmanInput in;
+  in.state_dir = dir;
+  in.proc_root = "/proc";
+  in.now_ms = now;
+  in.grace_ms = 30000;
+  return in;
+}
+
+}  // namespace
+
+TEST_CASE("memf dead-man switch: a fresh heartbeat leaves the freezes alone") {
+  const std::string dir = temp_dir();
+  Child c;
+  ::kill(c.pid, SIGSTOP);
+  CHECK_EQ(c.wait_for('T'), 'T');
+  CHECK(memf::write_heartbeat(memf::heartbeat_file(dir), kDeadBase));
+  CHECK(dm_write_ledger(dir, {dm_child(c.pid, kDeadBase - 1)})); /* past its until */
+  auto r = memf::run_deadman(dm_input(dir, kDeadBase + 5000));  /* heartbeat 5 s old */
+  CHECK(r.heartbeat_fresh);
+  CHECK_EQ(r.released, 0);
+  CHECK(c.state() == 'T'); /* the live agent owns it: still stopped */
+  memf::Ledger l(memf::ledger_file(dir));
+  bool clean = true;
+  std::vector<memf::Ledger::Entry> left;
+  l.load(clean, left);
+  CHECK_EQ(left.size(), 1u);
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("memf dead-man switch: a stale heartbeat and an expired until resume the child") {
+  const std::string dir = temp_dir();
+  Child c;
+  ::kill(c.pid, SIGSTOP);
+  CHECK_EQ(c.wait_for('T'), 'T');
+  CHECK(memf::write_heartbeat(memf::heartbeat_file(dir), kDeadBase - 60000)); /* 60 s old */
+  CHECK(dm_write_ledger(dir, {dm_child(c.pid, kDeadBase - 1)}));
+  auto r = memf::run_deadman(dm_input(dir, kDeadBase));
+  CHECK(!r.heartbeat_fresh);
+  CHECK_EQ(r.released, 1);
+  CHECK_EQ(r.gone, 0);
+  CHECK(c.wait_for('T') != 'T');
+
+  auto released_lines = memf::take_deadman_log(dir);
+  CHECK_EQ(released_lines.size(), 1u);
+  if (released_lines.size() == 1) {
+    CHECK_EQ(released_lines[0]["pid"].get<int>(), c.pid);
+    CHECK(released_lines[0]["resumed"].get<bool>());
+    CHECK(released_lines[0]["was_stopped"].get<bool>());
+    CHECK(released_lines[0]["parent"].get<bool>() == false);
+  }
+  CHECK(memf::take_deadman_log(dir).empty()); /* each release is reported once */
+
+  memf::Ledger l(memf::ledger_file(dir));
+  bool clean = false;
+  std::vector<memf::Ledger::Entry> left;
+  l.load(clean, left);
+  CHECK(clean && left.empty());
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("memf dead-man switch: an entry whose until has not passed waits") {
+  const std::string dir = temp_dir();
+  Child c;
+  ::kill(c.pid, SIGSTOP);
+  CHECK_EQ(c.wait_for('T'), 'T');
+  CHECK(memf::write_heartbeat(memf::heartbeat_file(dir), kDeadBase - 60000));
+  CHECK(dm_write_ledger(dir, {dm_child(c.pid, kDeadBase + 100000)}));
+  auto r = memf::run_deadman(dm_input(dir, kDeadBase));
+  CHECK_EQ(r.released, 0);
+  CHECK_EQ(r.waiting, 1);
+  CHECK(c.state() == 'T');
+  memf::Ledger l(memf::ledger_file(dir));
+  bool clean = true;
+  std::vector<memf::Ledger::Entry> left;
+  l.load(clean, left);
+  CHECK_EQ(left.size(), 1u);
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("memf dead-man switch: a missing heartbeat counts as stale") {
+  const std::string dir = temp_dir();
+  Child c;
+  ::kill(c.pid, SIGSTOP);
+  CHECK_EQ(c.wait_for('T'), 'T');
+  CHECK(dm_write_ledger(dir, {dm_child(c.pid, kDeadBase - 1)})); /* no heartbeat file at all */
+  auto r = memf::run_deadman(dm_input(dir, kDeadBase));
+  CHECK(!r.heartbeat_fresh);
+  CHECK_EQ(r.released, 1);
+  CHECK(c.wait_for('T') != 'T');
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("memf dead-man switch: a parent is released with its child, never alone") {
+  const std::string dir = temp_dir();
+  Child child;
+  Child parent;
+  ::kill(child.pid, SIGSTOP);
+  ::kill(parent.pid, SIGSTOP);
+  CHECK_EQ(child.wait_for('T'), 'T');
+  CHECK_EQ(parent.wait_for('T'), 'T');
+  CHECK(memf::write_heartbeat(memf::heartbeat_file(dir), kDeadBase - 60000));
+  /* The child's until has passed; the parent's entry is still in its window. */
+  CHECK(dm_write_ledger(dir, {dm_child(child.pid, kDeadBase - 1),
+                              dm_parent(parent.pid, child.pid, kDeadBase + 100000)}));
+  auto r = memf::run_deadman(dm_input(dir, kDeadBase));
+  CHECK_EQ(r.released, 1);
+  CHECK_EQ(r.parents, 1);
+  CHECK(child.wait_for('T') != 'T');
+  CHECK(parent.wait_for('T') != 'T');
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("memf dead-man switch: a parent whose child is still live is kept") {
+  const std::string dir = temp_dir();
+  Child child;
+  Child parent;
+  ::kill(child.pid, SIGSTOP);
+  ::kill(parent.pid, SIGSTOP);
+  CHECK_EQ(child.wait_for('T'), 'T');
+  CHECK_EQ(parent.wait_for('T'), 'T');
+  CHECK(memf::write_heartbeat(memf::heartbeat_file(dir), kDeadBase - 60000));
+  /* The parent's own until has passed, but its child is not due yet. */
+  CHECK(dm_write_ledger(dir, {dm_child(child.pid, kDeadBase + 100000),
+                              dm_parent(parent.pid, child.pid, kDeadBase - 1)}));
+  auto r = memf::run_deadman(dm_input(dir, kDeadBase));
+  CHECK_EQ(r.released, 0);
+  CHECK_EQ(r.parents, 0);
+  CHECK(parent.state() == 'T');
+  CHECK(child.state() == 'T');
+  memf::Ledger l(memf::ledger_file(dir));
+  bool clean = true;
+  std::vector<memf::Ledger::Entry> left;
+  l.load(clean, left);
+  CHECK_EQ(left.size(), 2u);
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("memf dead-man switch: an orphan parent past its until is released") {
+  const std::string dir = temp_dir();
+  Child parent;
+  ::kill(parent.pid, SIGSTOP);
+  CHECK_EQ(parent.wait_for('T'), 'T');
+  CHECK(memf::write_heartbeat(memf::heartbeat_file(dir), kDeadBase - 60000));
+  /* No child entry. The owner start is set (load() drops an owner with start 0) but matches no process. */
+  CHECK(dm_write_ledger(dir, {{parent.pid, memf::proc_start("/proc", parent.pid), kDeadBase, 2147000000, 12345,
+                               kDeadBase - 1}}));
+  auto r = memf::run_deadman(dm_input(dir, kDeadBase));
+  CHECK_EQ(r.parents, 1);
+  CHECK(parent.wait_for('T') != 'T');
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("memf dead-man switch: an entry without until reads as freeze time plus 60 s plus grace") {
+  const std::string dir = temp_dir();
+  Child old_one;
+  Child young_one;
+  ::kill(old_one.pid, SIGSTOP);
+  ::kill(young_one.pid, SIGSTOP);
+  CHECK_EQ(old_one.wait_for('T'), 'T');
+  CHECK_EQ(young_one.wait_for('T'), 'T');
+  CHECK(memf::write_heartbeat(memf::heartbeat_file(dir), kDeadBase - 60000));
+  /* until 0: a file from before D248. 200 s ago is past 60 s + 30 s; 1 s ago is not. */
+  CHECK(dm_write_ledger(dir, {dm_child(old_one.pid, 0, kDeadBase - 200000),
+                              dm_child(young_one.pid, 0, kDeadBase - 1000)}));
+  auto r = memf::run_deadman(dm_input(dir, kDeadBase));
+  CHECK_EQ(r.released, 1);
+  CHECK_EQ(r.waiting, 1);
+  CHECK(old_one.wait_for('T') != 'T');
+  CHECK(young_one.state() == 'T');
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("memf dead-man switch: a process that already exited is counted as gone") {
+  const std::string dir = temp_dir();
+  CHECK(memf::write_heartbeat(memf::heartbeat_file(dir), kDeadBase - 60000));
+  /* A pid no process has, with a start time that matches nothing. */
+  CHECK(dm_write_ledger(dir, {{2147000000, 12345, kDeadBase, 0, 0, kDeadBase - 1}}));
+  auto r = memf::run_deadman(dm_input(dir, kDeadBase));
+  CHECK_EQ(r.released, 0);
+  CHECK_EQ(r.gone, 1);
+  memf::Ledger l(memf::ledger_file(dir));
+  bool clean = false;
+  std::vector<memf::Ledger::Entry> left;
+  l.load(clean, left);
+  CHECK(clean && left.empty()); /* gone entries are removed too */
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("memf dead-man switch: heartbeat file and the until field round trip") {
+  const std::string dir = temp_dir();
+  const std::string hb = memf::heartbeat_file(dir);
+  CHECK_EQ(memf::read_heartbeat(hb), -1);
+  CHECK(memf::write_heartbeat(hb, 42));
+  CHECK_EQ(memf::read_heartbeat(hb), 42);
+
+  memf::Ledger l(memf::ledger_file(dir));
+  CHECK(l.set_entries({{100, 500, 1, 7, 300, 999}}));
+  memf::Ledger back(memf::ledger_file(dir));
+  bool clean = true;
+  std::vector<memf::Ledger::Entry> got;
+  back.load(clean, got);
+  CHECK(!clean);
+  CHECK_EQ(got.size(), 1u);
+  if (got.size() == 1) {
+    CHECK_EQ(got[0].until, 999);
+    CHECK_EQ(got[0].owner_pid, 7);
+    CHECK_EQ(got[0].owner_start, 300u);
+  }
+  CHECK(l.set_entries({}));
+  back.load(clean, got);
+  CHECK(clean && got.empty());
+  CHECK(memf::kHeartbeatEveryMs * 3 <= memf::kDeadmanStaleMs); /* three writes fit the window */
+  std::filesystem::remove_all(dir);
+}
+
 TEST_CASE("memf bundle store") {
   const std::string dir = temp_dir() + "/bundles";
   memf::BundleStore store(dir, 2, 1u << 20);
@@ -711,6 +1005,48 @@ TEST_CASE("memf collector off") {
   CHECK(seen.web.empty()); /* never configured */
   c.reset();
   std::filesystem::remove_all(dir);
+}
+
+/* PLAN 23d: the S3 exemptions are pushed when they change, keyed by the
+   program's inode (an upgraded binary keeps its exemption) and dropped for a
+   missing program (the safe direction). */
+TEST_CASE("memf socket exemptions follow the configured programs") {
+  const std::string dir = temp_dir();
+  const std::string prog = dir + "/exempt-prog";
+  fs::write_file_atomic(prog, "one", 0755);
+  struct stat st {};
+  CHECK(::stat(prog.c_str(), &st) == 0);
+  Sink sink;
+  FakeProbe::Seen seen;
+  auto o = test_options();
+  o.socket_exempt = {{prog, {2222, 22, 22}}, {dir + "/missing", {22}}};
+  auto c = started(o, dir, sink, &seen);
+  /* Two ports of the present program; the missing one adds nothing; 22 is not doubled. */
+  CHECK_EQ(seen.sx_calls, std::size_t{1});
+  CHECK_EQ(seen.sx.size(), std::size_t{2});
+  if (seen.sx.size() == 2) {
+    CHECK(seen.sx[0].ino == static_cast<std::uint64_t>(st.st_ino));
+    CHECK(seen.sx[0].port == 22);
+    CHECK(seen.sx[1].port == 2222);
+  }
+  /* Unchanged a minute later: refreshed, but nothing is pushed. */
+  c->tick(1700000000000 + 120000, sink);
+  CHECK_EQ(seen.sx_calls, std::size_t{1});
+  /* A new inode for the same path (an upgrade): pushed again. */
+  fs::write_file_atomic(prog, "two", 0755);
+  struct stat st2 {};
+  CHECK(::stat(prog.c_str(), &st2) == 0);
+  c->tick(1700000000000 + 240000, sink);
+  CHECK_EQ(seen.sx_calls, std::size_t{2});
+  if (seen.sx.size() == 2) CHECK(seen.sx[0].ino == static_cast<std::uint64_t>(st2.st_ino));
+  /* An empty dict turns the exemption off: nothing is written. */
+  const std::string dir2 = temp_dir();
+  Sink sink2;
+  FakeProbe::Seen seen2;
+  auto o2 = test_options();
+  o2.socket_exempt.clear();
+  auto c2 = started(o2, dir2, sink2, &seen2);
+  CHECK_EQ(seen2.sx_calls, std::size_t{0});
 }
 
 TEST_CASE("memf collector freezes collects and resumes") {
@@ -954,6 +1290,63 @@ TEST_CASE("memf collector recovers stopped processes") {
   }
   CHECK(sink.sections()["memforensics"]["unclean_stop"].get<bool>());
   c.reset();
+  std::filesystem::remove_all(dir);
+}
+
+/* PLAN 23e: a stopped wrapper (the parent) of a stopped child is resumed
+   with it after a crash; the child's ledger entry alone was not enough. */
+TEST_CASE("memf collector resumes the stopped parent of a frozen child") {
+  const std::string dir = temp_dir();
+  int fds[2] = {-1, -1};
+  CHECK(::pipe(fds) == 0);
+  const pid_t parent = ::fork();
+  if (parent == 0) {
+    ::close(fds[0]);
+    const pid_t kid = ::fork();
+    if (kid == 0)
+      for (;;) ::pause();
+    (void)!::write(fds[1], &kid, sizeof kid);
+    for (;;) ::pause();
+  }
+  ::close(fds[1]);
+  pid_t kid = 0;
+  CHECK(::read(fds[0], &kid, sizeof kid) == static_cast<ssize_t>(sizeof kid));
+  ::close(fds[0]);
+  ::usleep(20000);
+  ::kill(kid, SIGSTOP);
+  ::kill(parent, SIGSTOP);
+  auto state_of = [](pid_t p) {
+    memf::Stat st;
+    for (int i = 0; i < 50; ++i) {
+      auto t = fs::read_file("/proc/" + std::to_string(p) + "/stat", 4096);
+      if (t && memf::parse_stat(*t, st) && (st.state == 'T' || st.state == 't')) return st.state;
+      ::usleep(2000);
+    }
+    return '?';
+  };
+  CHECK_EQ(state_of(parent), 'T');
+  CHECK_EQ(state_of(kid), 'T');
+  {
+    memf::Ledger l(dir + "/memforensics.json");
+    CHECK(l.begin());
+    CHECK(l.add({kid, memf::proc_start("/proc", kid), 1}));
+    CHECK(l.add({parent, memf::proc_start("/proc", parent), 1, kid, memf::proc_start("/proc", kid)}));
+  }
+  Sink sink;
+  FakeProbe::Seen seen;
+  auto c = started(test_options(), dir, sink, &seen);
+  CHECK(state_of(kid) != 'T');
+  CHECK(state_of(parent) != 'T');
+  auto ev = of_type(drain_events(sink), "memf.recovery");
+  CHECK_EQ(ev.size(), 1u);
+  if (!ev.empty()) {
+    CHECK(ev[0].fields["resumed"] == json::array({kid}));
+    CHECK(ev[0].fields["parents"] == json::array({parent}));
+  }
+  c.reset();
+  ::kill(kid, SIGKILL);
+  ::kill(parent, SIGKILL);
+  ::waitpid(parent, nullptr, 0);
   std::filesystem::remove_all(dir);
 }
 
@@ -1501,7 +1894,10 @@ TEST_CASE("memf collector rate limit") {
   std::filesystem::remove_all(dir);
 }
 
-TEST_CASE("memf collector heavy load and enforce") {
+TEST_CASE("memf collector enforce is withdrawn") {
+  /* D234 / PLAN 14.18: a configured enforce runs as shadow, in the kernel
+     too, and never kills, whatever the load. */
+  static_assert(!memf::kAutoEnforce, "automatic enforcement is withdrawn (D234)");
   load::reset_for_tests();
   const std::string dir = temp_dir();
   Sink sink;
@@ -1513,13 +1909,15 @@ TEST_CASE("memf collector heavy load and enforce") {
   c->set_probe(std::make_unique<FakeProbe>(&seen));
   c->set_enforcer_for_tests("/bin/true", {});
   c->tick(1700000000000, sink);
-  /* D158: enforce behaves as shadow, in the kernel too. */
   CHECK_EQ(c->effective_mode(), static_cast<std::uint32_t>(MF_MODE_SHADOW));
   CHECK_EQ(seen.mode, static_cast<std::uint32_t>(MF_MODE_SHADOW));
+  CHECK(c->enforce_withdrawn());
   auto sec = sink.sections()["memforensics"];
   CHECK_EQ(sec["mode"].get<std::string>(), std::string("shadow"));
   CHECK_EQ(sec["configured_mode"].get<std::string>(), std::string("enforce"));
-  CHECK(sec["load_shadow"].get<bool>());
+  CHECK(sec["enforce_withdrawn"].get<bool>());
+  CHECK_EQ(sec["mode_source"].get<std::string>(), std::string("agent.conf"));
+  CHECK(!sec.contains("load_shadow")); /* the heavy-load rule does not apply (D234) */
   drain_events(sink);
 
   Child child;
@@ -1529,46 +1927,202 @@ TEST_CASE("memf collector heavy load and enforce") {
   if (!ev.empty()) {
     const auto& f = ev[0].fields;
     CHECK_EQ(f["mode"].get<std::string>(), std::string("shadow"));
-    CHECK(f["load_shadow"].get<bool>());
-    CHECK_EQ(f["configured_mode"].get<std::string>(), std::string("enforce"));
-    CHECK_EQ(f["load_level"].get<int>(), 2);
+    CHECK(f.contains("configured_mode"));
+    if (f.contains("configured_mode")) CHECK_EQ(f["configured_mode"].get<std::string>(), std::string("enforce"));
+    CHECK(f.contains("enforce_withdrawn"));
     CHECK(!f.contains("enforce"));
-    CHECK(f.contains("bundle")); /* thin, but kept for an acting hit */
-    CHECK(ev[0].raw.find("heavy load") != std::string::npos);
+    CHECK(!f.contains("load_shadow"));
   }
   CHECK(child.state() != 'T');
   CHECK(child.state() != 'Z');
 
-  /* A suspect at level 2 keeps no bundle. */
-  c->handle_hit(hit_for(child.pid, MF_HOOK_MMAP, MF_S1), 'B', 1700000002000, sink);
-  ev = of_type(drain_events(sink), "rce.suspect");
-  CHECK_EQ(ev.size(), 1u);
-  if (!ev.empty()) CHECK(!ev[0].fields.contains("bundle"));
-  CHECK(c->counts().shed >= 1u);
-
-  /* The load ends: enforce again, and the next acting hit kills. */
+  /* The load ends: still shadow. Nothing is killed or blocked. */
   load::publish(0, false, "");
   c->tick(1700000003000, sink);
-  CHECK_EQ(c->effective_mode(), static_cast<std::uint32_t>(MF_MODE_ENFORCE));
-  CHECK_EQ(seen.mode, static_cast<std::uint32_t>(MF_MODE_ENFORCE));
+  CHECK_EQ(c->effective_mode(), static_cast<std::uint32_t>(MF_MODE_SHADOW));
+  CHECK_EQ(seen.mode, static_cast<std::uint32_t>(MF_MODE_SHADOW));
   drain_events(sink);
   c->handle_hit(hit_for(child.pid, MF_HOOK_CREDS, MF_S9), 'B', 1700000004000, sink);
   ev = of_type(drain_events(sink), "rce.intercepted");
   CHECK_EQ(ev.size(), 1u);
-  if (!ev.empty()) {
-    const auto& f = ev[0].fields;
-    CHECK_EQ(f["mode"].get<std::string>(), std::string("enforce"));
-    CHECK(!f.contains("load_shadow"));
-    CHECK(f.contains("enforce"));
-    if (f.contains("enforce")) CHECK(f["enforce"]["killed"] == json::array({static_cast<int>(child.pid)}));
-    CHECK(f["would"] == json::array({"kill"}));
-    CHECK(f.contains("bundle")); /* collected before the kill */
-  }
-  CHECK_EQ(child.wait_for('Z'), 'Z');
-  CHECK_EQ(c->counts().enforced, 1u);
-  CHECK_EQ(c->counts().killed, 1u);
+  if (!ev.empty()) CHECK(!ev[0].fields.contains("enforce"));
+  CHECK(child.state() != 'Z');
+  CHECK_EQ(c->counts().enforced, 0u);
+  CHECK_EQ(c->counts().killed, 0u);
   c.reset();
   load::reset_for_tests();
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("memf auth chain follows the ancestors") {
+  /* D228 / PLAN 14.19 stage 2, on a fake procfs: the pid or an ancestor below
+     PID 1 has an auth-chain name. PID 1 never matches by name. */
+  const std::string dir = temp_dir();
+  auto put = [&](int pid, const std::string& comm, int ppid) {
+    const std::string base = dir + "/" + std::to_string(pid);
+    std::filesystem::create_directories(base);
+    std::ofstream(base + "/comm") << comm << "\n";
+    std::ofstream(base + "/stat") << pid << " (" << comm << ") S " << ppid << " " << pid << " " << pid
+                                  << " 0 -1 4194560 0 0\n";
+  };
+  put(1, "systemd", 0);
+  put(100, "sshd-session", 1);
+  put(200, "bash", 100);
+  put(300, "sudo", 200);
+  put(400, "bash", 300);
+  put(500, "cron", 1);
+  put(600, "bash", 500);
+  put(700, "my (odd) name", 600);
+  CHECK(memf::in_auth_chain(dir, 400));  /* bash under sudo */
+  CHECK(memf::in_auth_chain(dir, 300));  /* sudo itself */
+  CHECK(memf::in_auth_chain(dir, 200));  /* bash under sshd-session */
+  CHECK(!memf::in_auth_chain(dir, 600)); /* a cron job */
+  CHECK(!memf::in_auth_chain(dir, 700)); /* a comm with spaces and parentheses */
+  CHECK(!memf::in_auth_chain(dir, 1));
+  CHECK(!memf::in_auth_chain(dir, 999)); /* no such process */
+  CHECK(memf::auth_chain_name("sshd-session"));
+  CHECK(memf::auth_chain_name("eclipse-agent"));
+  CHECK(!memf::auth_chain_name("systemd"));
+  CHECK(!memf::auth_chain_name("bash"));
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("memf auth chain: sudo over SSH is not frozen") {
+  /* D228 regression: a process under sudo under sshd-session is never frozen
+     or killed. The tree is real: each program's comm is set with prctl. */
+  load::reset_for_tests();
+  const std::string dir = temp_dir();
+  int fds[2] = {-1, -1};
+  if (::pipe(fds) != 0) {
+    CHECK(false);
+    return;
+  }
+  const pid_t sshd = ::fork();
+  if (sshd == 0) {
+    ::close(fds[0]);
+    ::prctl(PR_SET_NAME, "sshd-session", 0, 0, 0);
+    const pid_t sudo = ::fork();
+    if (sudo == 0) {
+      ::prctl(PR_SET_NAME, "sudo", 0, 0, 0);
+      const pid_t target = ::fork();
+      if (target == 0) {
+        ::prctl(PR_SET_NAME, "bash", 0, 0, 0);
+        const pid_t me = ::getpid();
+        (void)!::write(fds[1], &me, sizeof me);
+        for (;;) ::pause();
+      }
+      int st = 0;
+      ::waitpid(target, &st, 0);
+      ::_exit(0);
+    }
+    int st = 0;
+    ::waitpid(sudo, &st, 0);
+    ::_exit(0);
+  }
+  ::close(fds[1]);
+  pid_t target = 0;
+  const bool got = ::read(fds[0], &target, sizeof target) == static_cast<ssize_t>(sizeof target);
+  ::close(fds[0]);
+  CHECK(got);
+  if (!got || target <= 0) {
+    ::kill(sshd, SIGKILL);
+    ::waitpid(sshd, nullptr, 0);
+    std::filesystem::remove_all(dir);
+    return;
+  }
+
+  Sink sink;
+  FakeProbe::Seen seen;
+  auto o = test_options();
+  o.mode = "shadow";
+  auto c = started(o, dir, sink, &seen);
+  CHECK(memf::in_auth_chain("/proc", static_cast<int>(target)));
+  CHECK(std::find(seen.protected_pids.begin(), seen.protected_pids.end(), static_cast<std::uint32_t>(sshd)) !=
+        seen.protected_pids.end()); /* sshd-session is protected by name, D228 */
+  drain_events(sink);
+
+  c->handle_hit(hit_for(target, MF_HOOK_CREDS, MF_S9), 'B', 1700000001000, sink);
+  auto ev = of_type(drain_events(sink), "rce.intercepted");
+  CHECK_EQ(ev.size(), 1u);
+  if (!ev.empty()) {
+    const auto& f = ev[0].fields;
+    CHECK(f["auth_chain"].get<bool>());
+    CHECK(f["protected"].get<bool>());
+    CHECK_EQ(f["frozen"].get<std::string>(), std::string("no"));
+  }
+  CHECK_EQ(c->counts().agent_frozen, 0u);
+  CHECK_EQ(c->counts().killed, 0u);
+
+  /* The same hit on a plain child is frozen by the agent: the control. */
+  Child child;
+  c->handle_hit(hit_for(child.pid, MF_HOOK_CREDS, MF_S9), 'B', 1700000002000, sink);
+  ev = of_type(drain_events(sink), "rce.intercepted");
+  CHECK_EQ(ev.size(), 1u);
+  if (!ev.empty()) {
+    CHECK(!ev[0].fields["auth_chain"].get<bool>());
+    CHECK_EQ(ev[0].fields["frozen"].get<std::string>(), std::string("agent"));
+  }
+
+  ::kill(target, SIGKILL);
+  ::waitpid(sshd, nullptr, 0);
+  c.reset();
+  load::reset_for_tests();
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("memf JIT runtime is alert only") {
+  /* D229 / PLAN 14.19 stage 2: an allowed JIT runtime gets an alert, never a
+     freeze, a kill or a block, whatever the signals. */
+  load::reset_for_tests();
+  const std::string dir = temp_dir();
+  Sink sink;
+  FakeProbe::Seen seen;
+  auto o = test_options();
+  o.mode = "shadow";
+  auto c = started(o, dir, sink, &seen);
+  drain_events(sink);
+  Child child;
+  auto h = hit_for(child.pid, MF_HOOK_CREDS, MF_S9);
+  h.flags |= MF_F_JIT;
+  c->handle_hit(h, 'B', 1700000001000, sink);
+  auto ev = drain_events(sink);
+  CHECK(of_type(ev, "rce.intercepted").empty());
+  auto sus = of_type(ev, "rce.suspect");
+  CHECK_EQ(sus.size(), 1u);
+  if (!sus.empty()) {
+    CHECK(!sus[0].fields["verdict"]["acts"].get<bool>());
+    CHECK_EQ(sus[0].fields["alert_only"].get<std::string>(), std::string("jit"));
+    CHECK_EQ(sus[0].fields["frozen"].get<std::string>(), std::string("no"));
+  }
+  CHECK_EQ(c->counts().frozen, 0u);
+  CHECK_EQ(c->counts().killed, 0u);
+  c.reset();
+  load::reset_for_tests();
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("memf enforcer withdraw clears saved blocks") {
+  const std::string dir = temp_dir();
+  const std::string proc = dir + "/proc";
+  std::filesystem::create_directories(proc);
+  std::filesystem::create_directories(dir + "/state/memforensics");
+  const std::int64_t now = 1700000000000;
+  {
+    std::ofstream f(dir + "/state/memforensics/blocks.json");
+    f << R"({"blocks":[{"address":"203.0.113.9","family":4,"created":1700000000000,"until":4102444800000,"reason":"test"}]})";
+  }
+  memf::Enforcer en(proc, dir + "/state", "/bin/true");
+  en.load(now);
+  CHECK_EQ(en.blocks(), 1u);
+  en.withdraw();
+  CHECK_EQ(en.blocks(), 0u);
+  std::ifstream in(dir + "/state/memforensics/blocks.json");
+  std::stringstream buf;
+  buf << in.rdbuf();
+  const auto j = json::parse(buf.str(), nullptr, false);
+  CHECK(j.is_object());
+  CHECK(j.contains("blocks"));
+  if (j.contains("blocks")) CHECK(j["blocks"].empty());
   std::filesystem::remove_all(dir);
 }
 
@@ -1603,3 +2157,44 @@ TEST_CASE("memf collector bpf tamper") {
   c.reset();
   std::filesystem::remove_all(dir);
 }
+
+#if defined(ECLIPSE_HAVE_EDR) && defined(LIBBPF_MAJOR_VERSION) && LIBBPF_MAJOR_VERSION >= 1
+/*
+ * D258: only the global function mf_vma_at calls bpf_find_vma, so the
+ * verifier checks its callback once. Called inline from the hooks, each
+ * call copied the hook's whole verifier state, and Linux 7.0 needed over
+ * 250 MB of kernel memory to load the connect hook. Reads the embedded
+ * object only; no kernel is needed.
+ */
+TEST_CASE("memf hooks reach bpf_find_vma only through mf_vma_at") {
+  bpf_object* obj = bpf_object__open_mem(memf::kMemfBpfObject, sizeof(memf::kMemfBpfObject), nullptr);
+  CHECK(obj != nullptr);
+  if (!obj) return;
+  constexpr int kFindVma = 180;
+  int connects = 0, through = 0, inline_calls = 0;
+  bpf_program* p = nullptr;
+  bpf_object__for_each_program(p, obj) {
+    const std::string name = bpf_program__name(p);
+    const bpf_insn* in = bpf_program__insns(p);
+    const std::size_t n = bpf_program__insn_cnt(p);
+    bool calls = false;
+    for (std::size_t i = 0; i < n; ++i) {
+      if (in[i].code != (BPF_JMP | BPF_CALL)) continue;
+      if (in[i].src_reg == 0 && in[i].imm == kFindVma) {
+        std::fprintf(stderr, "memf: %s calls bpf_find_vma inline\n", name.c_str());
+        ++inline_calls;
+      }
+      if (in[i].src_reg == BPF_PSEUDO_CALL) calls = true;
+    }
+    /* The connect hooks with find_vma: lsm, fmod_ret, fentry and kprobe. */
+    if (name.find("_connect_1") != std::string::npos) {
+      ++connects;
+      if (calls) ++through;
+    }
+  }
+  CHECK_EQ(inline_calls, 0);
+  CHECK_EQ(connects, 4);
+  CHECK_EQ(through, connects);
+  bpf_object__close(obj);
+}
+#endif

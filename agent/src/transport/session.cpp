@@ -2,19 +2,26 @@
  * Eclipse - Security Operations Center
  * Author: Rhythm113
  *
- * Agent session runtime implementation.
+ * Agent session runtime implementation, run by the root broker; the link
+ * itself is in privsep/netproc.cpp (PLAN 14.23 D279).
  */
 
 #include "transport/session.hpp"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pwd.h>
+#include <signal.h>
+#include <sodium.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
+#include <cstring>
 #include <chrono>
 #include <random>
 
@@ -39,6 +46,8 @@
 #include "collectors/web.hpp"
 #include "core/fsutil.hpp"
 #include "core/log.hpp"
+#include "privsep/netproc.hpp"
+#include "transport/esc.hpp"
 #include "version.hpp"
 
 namespace eclipse {
@@ -47,16 +56,14 @@ namespace {
 
 using nlohmann::json;
 
-constexpr std::int64_t kHandshakeMs = 15000;
-constexpr std::int64_t kRefusedRetryMs = 300000;
-constexpr double kTokenRate = 20.0;
-constexpr double kTokenBurst = 40.0;
 constexpr std::int64_t kDrainMs = 1000;
 constexpr std::int64_t kInventoryMinGapMs = 30000;
 constexpr std::size_t kChanReadChunk = std::size_t{32} * 1024;
 constexpr std::size_t kChanMaxBacklog = 4u << 20;
 constexpr std::size_t kConnHighWater = 1u << 20;
 constexpr std::size_t kMaxCommandIdLen = 64;
+/* Net that stays up this long resets the restart backoff. */
+constexpr std::int64_t kNetStableMs = 60000;
 
 std::int64_t mono_ms() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -67,6 +74,8 @@ std::int64_t wall_ms() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
       .count();
 }
+
+std::int64_t wall_sec() { return wall_ms() / 1000; }
 
 double jitter() {
   static std::mt19937_64 rng{std::random_device{}()};
@@ -99,6 +108,22 @@ collectors::Event ssh_event(const char* type, int severity, json fields, std::st
   return e;
 }
 
+collectors::Event agent_event(const char* type, int severity, json fields, std::string raw) {
+  collectors::Event e = ssh_event(type, severity, std::move(fields), std::move(raw));
+  e.category = "agent";
+  return e;
+}
+
+/* Owner and mode of a file or folder of net's (D281). */
+void hand_to(const std::string& path, const privsep::Account& a, bool change_user, mode_t mode) {
+  /* The mode first, while root still owns it: changing the mode of a
+     file root does not own needs CAP_FOWNER, which the unit drops. */
+  (void)::chmod(path.c_str(), mode);
+  if (change_user && ::chown(path.c_str(), a.uid, a.gid) != 0) {
+    throw std::runtime_error("chown " + path + ": " + std::strerror(errno));
+  }
+}
+
 }
 
 std::int64_t backoff_ms(int attempt, double jitter01) {
@@ -118,9 +143,14 @@ Intervals clamp_intervals(int heartbeat_sec, int metrics_sec, int inventory_sec)
   return out;
 }
 
-Session::Session(Config cfg, enroll::Identity id) : cfg_(std::move(cfg)), id_(std::move(id)) {}
+Session::Session(Config cfg, enroll::Identity id)
+    : cfg_(std::move(cfg)),
+      id_(std::move(id)),
+      keys_(cfg_.state_dir + "/broker/keys.json"),
+      ledger_(cfg_.state_dir + "/broker/ledger.json") {}
 
 Session::~Session() {
+  stop_net();
   if (guard_) guard_->stop();
   if (actions_) actions_->stop();
   close_all_channels("agent stopping");
@@ -130,8 +160,16 @@ Session::~Session() {
 }
 
 void Session::send(std::uint16_t channel, proto::Type type, const std::string& payload) {
-  if (conn_) conn_->queue(proto::encode(channel, type, payload));
+  if (net_ && !net_->send(channel, static_cast<std::uint8_t>(type), payload)) {
+    log::warn("privsep: the broker channel to net is full; dropped a frame of type ", static_cast<int>(type));
+  }
 }
+
+void Session::send_private(privsep::Msg m, const std::string& payload) {
+  if (net_ && !net_->send(m, payload)) log::warn("privsep: the broker channel to net is full; dropped a batch");
+}
+
+std::size_t Session::link_backlog() const { return net_queued_ + (net_ ? net_->queued() : 0); }
 
 void Session::send_inventory() {
   json host = collector_.inventory();
@@ -148,6 +186,7 @@ void Session::send_inventory() {
     if (!pkg_digest.empty() && pkg_digest == pkg_digest_sent_) pk.erase("list");
   }
   host["emergency_ssh"] = emergency_info();
+  host["privsep"] = privsep_info();
   json inv = {{"ts", wall_ms()}, {"host", std::move(host)}};
   auto dump = [](const json& j) { return j.dump(-1, ' ', false, json::error_handler_t::replace); };
   std::string payload = dump(inv);
@@ -162,6 +201,7 @@ void Session::send_inventory() {
     json base = collector_.inventory();
     base["mode"] = cfg_.mode;
     base["emergency_ssh"] = emergency_info();
+    base["privsep"] = privsep_info();
     payload = json{{"ts", wall_ms()}, {"host", std::move(base)}}.dump();
     pkg_digest.clear();
   }
@@ -171,83 +211,6 @@ void Session::send_inventory() {
   last_inventory_ = mono_ms();
 }
 
-void Session::push_batch(Batch b) {
-  /* While the link is down, warnings go to the disk spool, where they
-     outlive a restart and do not crowd the outbox (D159). */
-  if (phase_ == Phase::Disconnected && b.top >= 6 && spool_batch(b)) return;
-  outbox_.push_back(std::move(b));
-  if (outbox_.size() <= kMaxOutbox) return;
-  /* Full: the batch with the lowest top severity goes, oldest first.
-     Metrics (-1) go before any event. */
-  auto victim = std::min_element(outbox_.begin(), outbox_.end(),
-                                 [](const Batch& x, const Batch& y) { return x.top < y.top; });
-  Batch v = std::move(*victim);
-  outbox_.erase(victim);
-  if (!v.spool_name.empty() && spool_) {
-    /* Its file is still in the spool: it waits there to be taken again. */
-    spool_->release(v.spool_name);
-    return;
-  }
-  if (v.top >= 6 && spool_batch(v)) return;
-  if (v.top < 0) {
-    load::count_shed("outbox_dropped_samples", v.count);
-  } else {
-    load::count_shed(v.top >= 6 ? "outbox_dropped_warning" : "outbox_dropped", v.count);
-  }
-  if (dropped_++ % 100 == 0) log::warn("outbox full, dropping telemetry (", dropped_, " batches so far)");
-}
-
-bool Session::spool_batch(const Batch& b) {
-  if (!spool_ || b.events.empty()) return false;
-  return spool_->put(b.top, b.count, b.events) != Spool::Put::Failed;
-}
-
-void Session::load_spool() {
-  if (!spool_ || spool_->empty() || phase_ != Phase::Active) return;
-  if (outbox_.size() >= kMaxOutbox / 2) return;
-  const std::size_t room = std::min<std::size_t>(64, kMaxOutbox / 2 - outbox_.size());
-  auto items = spool_->take(room);
-  std::size_t n = 0;
-  /* Front of the outbox, in the spool's order (warnings, oldest first). */
-  for (auto it = items.rbegin(); it != items.rend(); ++it) {
-    json arr = json::parse(it->data, nullptr, false);
-    if (!arr.is_array() || arr.empty() || arr.size() > proto::kMaxEventsPerFrame) {
-      spool_->done(it->name);
-      continue;
-    }
-    Batch b;
-    b.seq = next_seq_++;
-    b.top = it->top;
-    b.count = arr.size();
-    b.events = std::move(it->data);
-    b.spool_name = it->name;
-    json msg = {{"seq", b.seq}, {"events", std::move(arr)}, {"spooled", true}};
-    b.frame = proto::encode(proto::kChanTelemetry, proto::Type::Events,
-                            msg.dump(-1, ' ', false, json::error_handler_t::replace));
-    outbox_.push_front(std::move(b));
-    ++n;
-  }
-  if (n > 0) log::info("sending ", n, " spooled batches, ", spool_->waiting(), " left");
-}
-
-void Session::release_spooled() {
-  if (!spool_) return;
-  for (const auto& b : outbox_) {
-    if (!b.spool_name.empty()) spool_->release(b.spool_name);
-  }
-}
-
-void Session::spool_unacked() {
-  if (!spool_) return;
-  std::size_t n = 0;
-  for (const auto& b : outbox_) {
-    /* A batch loaded from the spool still has its file there. */
-    if (!b.spool_name.empty()) continue;
-    if (b.top >= 6 && spool_batch(b)) ++n;
-  }
-  if (n > 0) log::info("spooled ", n, " unacked warning batches to ", cfg_.state_dir, "/spool");
-}
-
 void Session::enqueue_metrics(const std::vector<collectors::Sample>& samples) {
   for (std::size_t i = 0; i < samples.size(); i += proto::kMaxSamplesPerFrame) {
     std::size_t end = std::min(samples.size(), i + proto::kMaxSamplesPerFrame);
@@ -255,12 +218,7 @@ void Session::enqueue_metrics(const std::vector<collectors::Sample>& samples) {
     for (std::size_t k = i; k < end; ++k) {
       arr.push_back({{"ts", samples[k].ts}, {"name", samples[k].name}, {"value", samples[k].value}});
     }
-    Batch b;
-    b.seq = next_seq_++;
-    b.count = end - i;
-    json msg = {{"seq", b.seq}, {"samples", std::move(arr)}};
-    b.frame = proto::encode(proto::kChanTelemetry, proto::Type::Metrics, msg.dump());
-    push_batch(std::move(b));
+    send_private(privsep::Msg::Batch, privsep::batch_payload(false, -1, end - i, arr.dump()));
   }
 }
 
@@ -273,15 +231,8 @@ void Session::enqueue_events(const std::vector<collectors::Event>& events) {
   int top = 0;
   auto flush = [&]() {
     if (arr.empty()) return;
-    Batch b;
-    b.seq = next_seq_++;
-    b.top = top;
-    b.count = arr.size();
-    if (top >= 6) b.events = arr.dump(-1, ' ', false, json::error_handler_t::replace);
-    json msg = {{"seq", b.seq}, {"events", std::move(arr)}};
-    b.frame = proto::encode(proto::kChanTelemetry, proto::Type::Events,
-                            msg.dump(-1, ' ', false, json::error_handler_t::replace));
-    push_batch(std::move(b));
+    send_private(privsep::Msg::Batch,
+                 privsep::batch_payload(true, top, arr.size(), arr.dump(-1, ' ', false, json::error_handler_t::replace)));
     arr = json::array();
     bytes = 0;
     top = 0;
@@ -297,7 +248,7 @@ void Session::enqueue_events(const std::vector<collectors::Event>& events) {
     if (arr.size() >= proto::kMaxEventsPerFrame || bytes + size > kSoftBytes) flush();
     arr.push_back(std::move(j));
     bytes += size;
-    top = std::max(top, e.severity);
+    top = std::max(top, std::clamp(e.severity, 0, 15));
   }
   flush();
 }
@@ -415,23 +366,21 @@ void Session::start_collectors() {
   actions_->start();
   if (!cfg_.state_dir.empty())
     uploader_ = std::make_unique<transport::BundleUploader>(cfg_.state_dir + "/memforensics/bundles");
-  spool_ = std::make_unique<Spool>(cfg_.state_dir.empty() ? std::string() : cfg_.state_dir + "/spool");
   guard_ = std::make_unique<load::Guard>(cfg_.load, cfg_.memforensics, sink_, cfg_.state_dir);
   guard_->start();
 }
 
 void Session::drain_collectors(std::int64_t now) {
-  std::vector<collectors::Sample> samples;
-  std::vector<collectors::Event> events;
-  sink_.drain(samples, events);
-  if (phase_ != Phase::Pending) {
-    if (!samples.empty()) enqueue_metrics(samples);
-    if (!events.empty()) enqueue_events(events);
-  }
-  load::note_outbox(outbox_.size());
-  if (spool_) {
-    load::count_shed("spool_dropped_warning", spool_->take_dropped());
-    load_spool();
+  /* While net is down the Sink keeps collecting within its own limits; a
+     pending agent's telemetry is dropped as before the split. */
+  if (net_) {
+    std::vector<collectors::Sample> samples;
+    std::vector<collectors::Event> events;
+    sink_.drain(samples, events);
+    if (net_phase_ != "pending") {
+      if (!samples.empty()) enqueue_metrics(samples);
+      if (!events.empty()) enqueue_events(events);
+    }
   }
   if (sink_.take_changed()) inventory_dirty_ = true;
   if (master_) {
@@ -440,6 +389,7 @@ void Session::drain_collectors(std::int64_t now) {
       /* Changed on the host (eclipse-agent master set|clear), not by master.set. */
       master_mtime_ = mt;
       inventory_dirty_ = true;
+      send_hello_info();
       const bool set = master_->is_set();
       sink_.event(ssh_event("ssh.emergency.master_changed", 6, {{"via", "host"}, {"set", set}},
                             set ? "emergency master password changed on the host"
@@ -451,187 +401,302 @@ void Session::drain_collectors(std::int64_t now) {
     /* Results of host actions; the server drops an action after two
        minutes, so results made while disconnected are not kept. */
     for (auto& r : actions_->take_results()) {
-      if (phase_ == Phase::Active && conn_) send(proto::kChanControl, proto::Type::CommandResult, r);
+      note_action_results(r);
+      if (link_active()) send(proto::kChanControl, proto::Type::CommandResult, r);
     }
   }
-  if (inventory_dirty_ && phase_ == Phase::Active && conn_ && now - last_inventory_ >= kInventoryMinGapMs) {
-    send_inventory();
-  }
+  if (inventory_dirty_ && link_active() && now - last_inventory_ >= kInventoryMinGapMs) send_inventory();
   if (state_) state_->flush_if_due(now);
-}
-
-bool Session::take_token(std::int64_t now) {
-  tokens_ = std::min(kTokenBurst, tokens_ + static_cast<double>(now - tokens_at_) / 1000.0 * kTokenRate);
-  tokens_at_ = now;
-  if (tokens_ < 1.0) return false;
-  tokens_ -= 1.0;
-  return true;
-}
-
-void Session::pump_outbox(std::int64_t now) {
-  if (phase_ != Phase::Active || !conn_) return;
-  std::size_t in_flight = 0;
-  for (const auto& b : outbox_) {
-    if (b.sent) ++in_flight;
-  }
-  /* Warnings (severity 6 and above) first, then the rest (D159). */
-  for (int pass = 0; pass < 2; ++pass) {
-    for (auto& b : outbox_) {
-      if (in_flight >= kMaxInFlight || conn_->queued() > (1u << 20)) return;
-      if (b.sent || (pass == 0) != (b.top >= 6)) continue;
-      if (!take_token(now)) return;
-      conn_->queue(b.frame);
-      b.sent = true;
-      b.sent_at = now;
-      ++in_flight;
-    }
-  }
+  ledger_.flush();
 }
 
 /* One BUNDLE at a time, while the link keeps up and only after the
    telemetry backlog is on its way: events first, bundles after. */
 void Session::pump_bundles(std::int64_t now) {
-  if (!uploader_ || phase_ != Phase::Active || !conn_) return;
-  if (conn_->queued() > (256u << 10)) return;
+  if (!uploader_ || !link_active()) return;
+  if (link_backlog() > (256u << 10)) return;
   auto p = uploader_->next(now, load::level());
   if (p) send(proto::kChanTelemetry, proto::Type::Bundle, *p);
 }
 
-void Session::switch_transport() {
-  if (cfg_.transport != "auto") return;
-  const auto other = transport_ == enroll::Transport::Tls ? enroll::Transport::Wss : enroll::Transport::Tls;
-  if (!enroll::transport_usable(id_, other)) return;
-  transport_ = other;
-  log::info("next attempt over ", enroll::transport_name(other));
+/* ---- the net process (PLAN 14.23 D276, D280, D281, D284) ---- */
+
+void Session::prepare_net_dir() {
+  net_dir_ = cfg_.state_dir + "/net";
+  fs::ensure_dir(cfg_.state_dir + "/broker", 0700);
+  fs::ensure_dir(net_dir_, 0700);
+  hand_to(net_dir_, net_account_, net_change_user_, 0700);
+  /* Net's copies of the identity. The root originals stay where they are
+     (a downgrade finds them) and are copied again after a new enrollment;
+     a link key net pinned lives only in its own copy (D281). */
+  const char* files[] = {"ca.pem", "agent.crt", "agent.key", "link.key", "enrollment.json"};
+  std::string all;
+  for (const char* f : files) {
+    auto text = fs::read_file(fs::join(cfg_.state_dir, f), 1u << 20);
+    all += f;
+    all.push_back('\0');
+    if (text) all += *text;
+    all.push_back('\0');
+  }
+  unsigned char h[crypto_generichash_BYTES];
+  crypto_generichash(h, sizeof h, reinterpret_cast<const unsigned char*>(all.data()), all.size(), nullptr, 0);
+  const std::string stamp = privsep::b64_encode(std::string(reinterpret_cast<const char*>(h), sizeof h));
+  const std::string stamp_file = cfg_.state_dir + "/broker/net-seed";
+  const auto old = fs::read_file(stamp_file, 256);
+  bool missing = false;
+  for (const char* f : files) {
+    if (fs::exists(fs::join(cfg_.state_dir, f)) && !fs::exists(fs::join(net_dir_, f))) missing = true;
+  }
+  if (!old || *old != stamp || missing) {
+    for (const char* f : files) {
+      auto text = fs::read_file(fs::join(cfg_.state_dir, f), 1u << 20);
+      if (!text) continue;
+      const std::string to = fs::join(net_dir_, f);
+      fs::write_file_atomic(to, *text, 0600);
+      hand_to(to, net_account_, net_change_user_, 0600);
+    }
+    fs::write_file_atomic(stamp_file, stamp, 0600);
+    log::info("privsep: copied the enrolled identity to ", net_dir_);
+  }
+  ws_ca_copy_.clear();
+  if (!cfg_.ws_ca_file.empty()) {
+    if (auto ca = fs::read_file(cfg_.ws_ca_file, 1u << 20)) {
+      ws_ca_copy_ = net_dir_ + "/ws-ca.pem";
+      fs::write_file_atomic(ws_ca_copy_, *ca, 0600);
+      hand_to(ws_ca_copy_, net_account_, net_change_user_, 0600);
+    } else {
+      log::warn("privsep: cannot read ws_ca_file ", cfg_.ws_ca_file, "; the WebSocket uses the system store");
+    }
+  }
+  /* The spool moves once from state_dir/spool; its files become net's. */
+  const std::string spool = net_dir_ + "/spool";
+  const std::string old_spool = cfg_.state_dir + "/spool";
+  if (!fs::exists(spool) && fs::exists(old_spool) && ::rename(old_spool.c_str(), spool.c_str()) == 0) {
+    log::info("privsep: moved the spool to ", spool);
+  }
+  fs::ensure_dir(spool, 0700);
+  hand_to(spool, net_account_, net_change_user_, 0700);
+  if (DIR* d = ::opendir(spool.c_str())) {
+    while (dirent* e = ::readdir(d)) {
+      const std::string n = e->d_name;
+      if (n == "." || n == "..") continue;
+      const std::string p = spool + "/" + n;
+      struct stat st{};
+      if (::lstat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode)) hand_to(p, net_account_, net_change_user_, 0600);
+    }
+    ::closedir(d);
+  }
 }
 
-void Session::take_server_key(const std::string& payload) {
-  auto key = enroll::response_link_key(payload);
-  if (!key) {
-    log::warn("server sent a malformed link_key");
-    return;
-  }
-  if (key->empty() || *key == id_.server_link_key) return;
-  /* Only a key that came over mutual TLS (the server proved the pinned CA)
-     may be pinned or replace a pinned one; over the WebSocket the pinned
-     key was already checked in the handshake. */
-  if (!conn_ || !conn_->mutual_tls()) {
-    log::warn("server link key in HelloAck differs from the pinned one; ignored outside port 8443");
-    return;
-  }
+void Session::start_net(std::int64_t now) {
+  net_error_.clear();
   std::string err;
-  if (enroll::pin_server_key(id_, *key, err)) {
-    log::info("pinned server link key ", esc::format_key(*key));
+  if (::geteuid() == 0) {
+    auto a = privsep::ensure_account(privsep::kNetUser, "Eclipse agent network side", err);
+    if (!a) {
+      net_error_ = err;
+      log::error("privsep: ", err, "; the link stays down (net is never run as root)");
+      net_next_start_ = now + 60000;
+      write_status();
+      return;
+    }
+    net_account_ = *a;
+    net_change_user_ = true;
   } else {
-    log::warn("pin server link key: ", err);
+    /* Tests and development: net keeps this user, still sandboxed. */
+    net_account_ = {::getuid(), ::getgid()};
+    net_change_user_ = false;
   }
+  try {
+    prepare_net_dir();
+  } catch (const std::exception& e) {
+    net_error_ = std::string("preparing ") + net_dir_ + ": " + e.what();
+    log::error("privsep: ", net_error_);
+    net_next_start_ = now + backoff_ms(net_failures_++, jitter());
+    write_status();
+    return;
+  }
+  privsep::SpawnSpec spec;
+  spec.args = {"child", "net", "."};
+  spec.cwd = net_dir_;
+  spec.account = net_account_;
+  spec.change_user = net_change_user_;
+  auto child = privsep::spawn(spec, err);
+  if (!child) {
+    net_error_ = err;
+    log::error("privsep: cannot start net: ", err);
+    net_next_start_ = now + backoff_ms(net_failures_++, jitter());
+    write_status();
+    return;
+  }
+  net_pid_ = child->pid;
+  net_ = std::make_unique<privsep::Channel>(child->fd);
+  net_started_ = now;
+  net_phase_ = "starting";
+  net_queued_ = 0;
+  (void)net_->send(privsep::Msg::Config, privsep::net_config(cfg_, ".", ws_ca_copy_.empty() ? std::string() : "./ws-ca.pem"));
+  send_hello_info();
+  log::info("privsep: net started as pid ", net_pid_, net_change_user_ ? " (user eclipse-net)" : " (same user)");
+  write_status();
 }
 
-bool Session::connect_once(std::int64_t now) {
-  std::string err;
-  const char* via = enroll::transport_name(transport_);
-  log::debug("connecting over ", via);
-  conn_ = enroll::connect_link(id_, cfg_, transport_, static_cast<int>(kHandshakeMs), err);
-  if (!conn_) {
-    log::warn("connect over ", via, " failed: ", err);
-    switch_transport();
-    return false;
-  }
-  reader_.reset();
-  for (auto& b : outbox_) b.sent = false;
-  phase_ = Phase::AwaitAck;
-  const auto t = mono_ms();
-  last_rx_ = t;
-  hello_deadline_ = t + kHandshakeMs;
-  tokens_ = kTokenBurst;
-  tokens_at_ = t;
-  json hello = {{"protocol", kProtocolVersion},
-                {"agent_version", kAgentVersion},
-                {"hostname", collectors::local_hostname()},
-                {"boot_id", collectors::boot_id()},
-                {"emergency_ssh", emergency_info()}};
-  if (id_.link_key.pk.size() == 32) hello["link_key"] = id_.link_key.text();
-  send(proto::kChanControl, proto::Type::Hello, hello.dump());
-  (void)now;
-  return true;
+void Session::send_hello_info() {
+  if (!net_) return;
+  json j = {{"hostname", collectors::local_hostname()},
+            {"boot_id", collectors::boot_id()},
+            {"emergency_ssh", emergency_info()}};
+  (void)net_->send(privsep::Msg::HelloInfo, j.dump());
 }
 
-void Session::disconnect(const std::string& why, std::int64_t retry_in_ms) {
-  close_all_channels("link lost: " + why);
-  if (conn_) {
-    log::info("disconnected from ", conn_->peer(), ": ", why, "; retry in ", retry_in_ms / 1000, " s");
-    conn_->shutdown();
-    conn_.reset();
-    /* No HelloAck on this connection: the attempt failed. */
-    if (phase_ == Phase::AwaitAck) switch_transport();
-  }
-  reader_.reset();
+void Session::link_lost() {
+  close_all_channels("link lost");
   pkg_digest_sent_.clear();
   if (uploader_) uploader_->reset();
-  phase_ = Phase::Disconnected;
-  next_connect_ = mono_ms() + retry_in_ms;
 }
 
-void Session::handle_frame(const proto::Frame& f, std::int64_t now) {
-  const auto type = static_cast<proto::Type>(f.type);
-  switch (type) {
-    case proto::Type::HelloAck: {
-      json j = json::parse(f.payload, nullptr, false);
-      if (!j.is_object()) {
-        disconnect("malformed HelloAck", backoff_ms(attempt_++, jitter()));
+void Session::net_gone(const std::string& why, std::int64_t now) {
+  if (link_active()) link_lost();
+  net_.reset();
+  net_pid_ = -1;
+  net_phase_ = "down";
+  net_queued_ = 0;
+  ++net_restarts_;
+  if (now - net_started_ >= kNetStableMs) net_failures_ = 0;
+  const auto wait = backoff_ms(net_failures_++, jitter());
+  net_next_start_ = now + wait;
+  log::warn("privsep: net ", why, "; restarting it in ", wait / 1000, " s");
+  write_status();
+}
+
+void Session::check_net(std::int64_t now) {
+  if (net_pid_ > 0) {
+    int status = 0;
+    const pid_t r = ::waitpid(net_pid_, &status, WNOHANG);
+    if (r == net_pid_) {
+      std::string why = "exited";
+      if (WIFEXITED(status)) why = "exited with code " + std::to_string(WEXITSTATUS(status));
+      if (WIFSIGNALED(status)) why = "was killed by signal " + std::to_string(WTERMSIG(status));
+      if (!net_error_.empty()) why += " (" + net_error_ + ")";
+      net_gone(why, now);
+    }
+  }
+  if (!net_ && net_pid_ < 0 && now >= net_next_start_) start_net(now);
+}
+
+void Session::stop_net() {
+  if (net_pid_ <= 0) return;
+  if (net_) {
+    (void)net_->send(privsep::Msg::Stop, "");
+    (void)net_->flush_blocking(2000);
+  }
+  /* Net flushes the link and spools what is unacked; then it exits. */
+  const auto end = mono_ms() + 4000;
+  int status = 0;
+  while (mono_ms() < end) {
+    if (::waitpid(net_pid_, &status, WNOHANG) == net_pid_) {
+      net_pid_ = -1;
+      break;
+    }
+    ::poll(nullptr, 0, 50);
+  }
+  if (net_pid_ > 0) {
+    ::kill(net_pid_, SIGKILL);
+    (void)::waitpid(net_pid_, &status, 0);
+    net_pid_ = -1;
+  }
+  net_.reset();
+  net_phase_ = "down";
+}
+
+void Session::on_link(const json& j) {
+  const std::string phase = str_field(j, "phase");
+  if (phase == "error") {
+    net_error_ = collectors::printable(str_field(j, "error"), 300);
+    log::error("privsep: net: ", net_error_);
+    return;
+  }
+  const auto gen = j.value("gen", std::uint64_t{0});
+  const bool was_active = link_active();
+  if (was_active && (phase != "active" || gen != net_gen_)) link_lost();
+  net_phase_ = phase.empty() ? "disconnected" : phase;
+  net_gen_ = gen;
+  net_transport_ = collectors::printable(str_field(j, "transport"), 8);
+  net_queued_ = j.value("queued", std::size_t{0});
+  load::note_outbox(j.value("outbox", std::size_t{0}));
+  if (auto shed = j.find("shed"); shed != j.end() && shed->is_object()) {
+    for (auto& [name, n] : shed->items()) {
+      if (!n.is_number_unsigned()) continue;
+      /* The load module keeps its own names; only net's known ones. */
+      for (const char* k : {"outbox_dropped_samples", "outbox_dropped_warning", "outbox_dropped",
+                            "spool_dropped_warning"}) {
+        if (name == k) load::count_shed(k, n.get<std::uint64_t>());
+      }
+    }
+  }
+  if (net_phase_ != "starting") net_error_.clear();
+  write_status();
+}
+
+void Session::on_server(const json& j, std::int64_t now) {
+  iv_ = clamp_intervals(int_field(j, "heartbeat_sec"), int_field(j, "metrics_sec"), int_field(j, "inventory_sec"));
+  server_version_ = collectors::printable(str_field(j, "server_version"), 64);
+  const std::string key = str_field(j, "command_key");
+  if (!key.empty()) {
+    std::string why;
+    const bool had = !keys_.key().empty();
+    if (keys_.offer(id_.server_link_key, key, str_field(j, "command_key_sig"), why)) {
+      if (!had) log::info("privsep: pinned the server command key ", key);
+    } else {
+      log::warn("privsep: server command key refused: ", why);
+      sink_.event(agent_event("agent.command_key.rejected", 8, {{"reason", why}},
+                              "server command key refused: " + why));
+    }
+  }
+  if (str_field(j, "status") == "active") {
+    net_phase_ = "active";
+    net_gen_ = j.value("gen", net_gen_);
+    send_inventory();
+    next_inventory_ = now + iv_.inventory_ms;
+    next_sample_ = std::min(next_sample_, now + iv_.metrics_ms);
+  }
+  write_status();
+}
+
+void Session::handle_net_frame(const proto::Frame& f, std::int64_t now) {
+  if (f.type >= 0x80) {
+    json j = json::parse(f.payload, nullptr, false);
+    if (!j.is_object()) return;
+    switch (static_cast<privsep::Msg>(f.type)) {
+      case privsep::Msg::Link: on_link(j); return;
+      case privsep::Msg::Server: on_server(j, now); return;
+      case privsep::Msg::Hint: {
+        auto it = j.find("load");
+        if (it != j.end() && it->is_number_integer()) load::server_hint(it->get<int>());
         return;
       }
-      iv_ = clamp_intervals(int_field(j, "heartbeat_sec"), int_field(j, "metrics_sec"), int_field(j, "inventory_sec"));
-      take_server_key(f.payload);
-      const std::string status = str_field(j, "status");
-      next_heartbeat_ = now + iv_.heartbeat_ms;
-      if (status == "active") {
-        if (phase_ != Phase::Active) {
-          log::info("session active with server ", str_field(j, "server_version"), " (heartbeat ",
-                    iv_.heartbeat_ms / 1000, " s, metrics ", iv_.metrics_ms / 1000, " s)");
-        }
-        phase_ = Phase::Active;
-        attempt_ = 0;
-        load_spool();
-        send_inventory();
-        next_inventory_ = now + iv_.inventory_ms;
-        next_sample_ = std::min(next_sample_, now + iv_.metrics_ms);
-      } else if (status == "pending") {
-        if (phase_ != Phase::Pending) log::info("agent ", id_.agent_id, " is pending approval on the server");
-        phase_ = Phase::Pending;
-        attempt_ = 0;
-        release_spooled();
-        outbox_.clear();
-      } else {
-        disconnect("unknown status '" + status + "'", kRefusedRetryMs);
-      }
-      return;
+      default: return;
     }
-    case proto::Type::HeartbeatAck: {
-      /* The server's backpressure hint (D163), "load": 1 to 3. */
-      if (f.payload.find("\"load\"") == std::string::npos) return;
-      json j = json::parse(f.payload, nullptr, false);
-      auto it = j.is_object() ? j.find("load") : j.end();
-      if (it != j.end() && it->is_number_integer()) load::server_hint(it->get<int>());
-      return;
-    }
+  }
+  if (!privsep::forward_to_broker_ok(f.channel, f.type)) {
+    log::warn("privsep: net sent frame type ", static_cast<int>(f.type), " that the broker does not take");
+    return;
+  }
+  switch (static_cast<proto::Type>(f.type)) {
     case proto::Type::Command: {
-      if (f.channel != proto::kChanControl || phase_ != Phase::Active) return;
+      if (!link_active()) return;
       json j = json::parse(f.payload, nullptr, false);
       if (j.is_object()) handle_command(j);
       return;
     }
     case proto::Type::ChanOpen: {
-      if (f.channel != proto::kChanControl) return;
       json j = json::parse(f.payload, nullptr, false);
       if (j.is_object()) open_channel(j);
       return;
     }
     case proto::Type::ChanData:
-      if (f.channel > proto::kChanTelemetry) channel_input(f.channel, f.payload);
+      channel_input(f.channel, f.payload);
       return;
     case proto::Type::ChanClose: {
-      if (f.channel != proto::kChanControl) return;
       json j = json::parse(f.payload, nullptr, false);
       auto it = j.is_object() ? j.find("channel") : j.end();
       if (it != j.end() && it->is_number_unsigned() && it->get<std::uint64_t>() <= 0xffff) {
@@ -639,202 +704,181 @@ void Session::handle_frame(const proto::Frame& f, std::int64_t now) {
       }
       return;
     }
-    case proto::Type::Ack: {
-      json j = json::parse(f.payload, nullptr, false);
-      auto it = j.is_object() ? j.find("seq") : j.end();
-      if (it == j.end() || !it->is_number_unsigned()) return;
-      const auto seq = it->get<std::uint64_t>();
-      auto hint = j.find("load");
-      if (hint != j.end() && hint->is_number_integer()) load::server_hint(hint->get<int>());
-      auto b = std::find_if(outbox_.begin(), outbox_.end(), [&](const Batch& x) { return x.seq == seq; });
-      if (b != outbox_.end()) {
-        if (!b->spool_name.empty() && spool_) spool_->done(b->spool_name);
-        outbox_.erase(b);
-      }
-      return;
-    }
     case proto::Type::BundleAck: {
-      if (f.channel != proto::kChanTelemetry || !uploader_) return;
+      if (!uploader_) return;
       json j = json::parse(f.payload, nullptr, false);
       uploader_->on_ack(j, now);
       return;
     }
-    case proto::Type::Error: {
-      json j = json::parse(f.payload, nullptr, false);
-      const std::string code = j.is_object() ? str_field(j, "code") : std::string{};
-      const std::string msg = j.is_object() ? str_field(j, "message") : std::string{};
-      log::warn("server error ", code, ": ", msg);
-      if (code == "rejected" || code == "removed") {
-        log::error("agent ", id_.agent_id, " was ", code, " by the server; re-enroll with --force if this is wrong");
-        disconnect(code, kRefusedRetryMs);
-      } else {
-        disconnect("server error " + code, backoff_ms(attempt_++, jitter()));
-      }
-      return;
-    }
     default:
-      log::debug("ignoring frame type ", static_cast<int>(f.type), " on channel ", f.channel);
       return;
   }
 }
 
-int Session::run(const std::atomic<bool>& stop) {
-  if (cfg_.transport == "wss" ||
-      (cfg_.transport == "auto" && !enroll::transport_usable(id_, enroll::Transport::Tls))) {
-    transport_ = enroll::Transport::Wss;
+json Session::privsep_info() const {
+  json j = {{"net_running", net_pid_ > 0},
+            {"net_restarts", net_restarts_},
+            {"command_key", !keys_.key().empty()},
+            {"link", net_phase_},
+            {"transport", net_transport_}};
+  if (net_pid_ > 0) {
+    json f = privsep::process_facts(net_pid_);
+    j["net"] = {{"uid", f.value("uid", -1L)},
+                {"cap_eff", f.value("cap_eff", std::string())},
+                {"no_new_privs", f.value("no_new_privs", false)},
+                {"seccomp", f.value("seccomp", std::string())},
+                {"namespaces", f.value("namespaces", json::array())}};
   }
+  if (!net_error_.empty()) j["error"] = net_error_;
+  return j;
+}
+
+void Session::write_status() {
+  json j = privsep_info();
+  j["broker_pid"] = ::getpid();
+  j["net_pid"] = net_pid_;
+  j["server_version"] = server_version_;
+  if (!keys_.key().empty()) j["command_key_text"] = esc::format_key(keys_.key());
+  const std::string text = j.dump(2) + "\n";
+  if (text == status_written_) return;
+  try {
+    fs::write_file_atomic(cfg_.state_dir + "/broker/status.json", text, 0600);
+    status_written_ = text;
+  } catch (const std::exception& e) {
+    log::debug("privsep: status file: ", e.what());
+  }
+}
+
+/* ---- signed commands (D265, D277, D282) ---- */
+
+void Session::reject_command(const std::string& id, const std::string& name, privsep::Verdict v) {
+  const std::string why = privsep::verdict_text(v);
+  json res = {{"id", id}, {"ok", false}, {"error", why}};
+  send(proto::kChanControl, proto::Type::CommandResult, res.dump());
+  const std::string n = collectors::printable(name, 64);
+  sink_.event(agent_event("agent.command.rejected", v == privsep::Verdict::NoKey ? 6 : 8,
+                          {{"command", n}, {"id", collectors::printable(id, 64)}, {"reason", why}},
+                          "command " + n + " refused: " + why));
+  log::warn("command ", n, " (", collectors::printable(id, 64), ") refused: ", why);
+}
+
+void Session::note_action_results(const std::string& result_json) {
+  json r = json::parse(result_json, nullptr, false);
+  if (!r.is_object()) return;
+  const std::string id = str_field(r, "id");
+  if (!id.empty() && ledger_.find(id)) ledger_.record(id, result_json, 0, wall_sec());
+}
+
+int Session::run(const std::atomic<bool>& stop) {
   std::string where;
   if (id_.has_server && cfg_.transport != "wss") where = id_.server.str();
   if (!id_.ws_url.empty() && cfg_.transport != "tls") where += (where.empty() ? "" : " or ") + id_.ws_url;
   log::info("eclipse-agent ", kAgentVersion, " starting, agent ", id_.agent_id, ", server ", where, " (transport ",
             cfg_.transport, "), mode ", cfg_.mode);
+  if (sodium_init() < 0) log::warn("libsodium failed to initialise; signed commands cannot be checked");
+  keys_.load(id_.server_link_key);
+  ledger_.load(wall_sec());
+  if (keys_.key().empty()) {
+    log::info("privsep: no server command key yet; host actions and setters wait for a server that signs them");
+  }
   next_sample_ = mono_ms();
-  next_connect_ = mono_ms();
   start_collectors();
   start_emergency_ssh();
+  start_net(mono_ms());
 
   while (!stop.load()) {
     std::int64_t now = mono_ms();
 
     if (now >= next_sample_) {
       auto samples = collector_.sample(wall_ms());
-      if (phase_ != Phase::Pending && !samples.empty()) enqueue_metrics(samples);
+      if (net_ && net_phase_ != "pending" && !samples.empty()) enqueue_metrics(samples);
       next_sample_ = now + iv_.metrics_ms;
     }
     if (now >= next_drain_) {
       drain_collectors(now);
       next_drain_ = now + kDrainMs;
     }
-
-    if (!conn_) {
-      if (now >= next_connect_) {
-        if (!connect_once(now)) {
-          next_connect_ = mono_ms() + backoff_ms(attempt_++, jitter());
-        }
-        continue;
-      }
-      const auto wait = std::max<std::int64_t>(0, std::min(next_connect_, next_sample_) - now);
-      ::poll(nullptr, 0, static_cast<int>(std::min<std::int64_t>(wait, 1000)));
-      continue;
-    }
-
-    if (phase_ == Phase::AwaitAck && now >= hello_deadline_) {
-      disconnect("no HelloAck within 15 s", backoff_ms(attempt_++, jitter()));
-      continue;
-    }
-    if (phase_ != Phase::AwaitAck && now - last_rx_ > 3 * iv_.heartbeat_ms) {
-      disconnect("server silent for 3 heartbeats", backoff_ms(attempt_++, jitter()));
-      continue;
-    }
-    if (phase_ == Phase::Active) {
-      bool stale = false;
-      for (const auto& b : outbox_) {
-        if (b.sent && now - b.sent_at > kAckTimeoutMs) {
-          stale = true;
-          break;
-        }
-      }
-      if (stale) {
-        disconnect("no ack for 30 s", backoff_ms(attempt_++, jitter()));
-        continue;
-      }
-    }
-    if ((phase_ == Phase::Active || phase_ == Phase::Pending) && now >= next_heartbeat_) {
-      send(proto::kChanControl, proto::Type::Heartbeat, json{{"ts", wall_ms()}}.dump());
-      next_heartbeat_ = now + iv_.heartbeat_ms;
-    }
-    if (phase_ == Phase::Active && now >= next_inventory_) {
+    if (link_active() && now >= next_inventory_) {
       send_inventory();
       next_inventory_ = now + iv_.inventory_ms;
     }
-    pump_outbox(now);
     pump_bundles(now);
-
-    if (conn_->queued() > 0 && conn_->flush() == Link::Io::Error) {
-      disconnect(conn_->error(), backoff_ms(attempt_++, jitter()));
-      continue;
+    check_net(now);
+    if (net_ && net_->want_write() && net_->flush() != privsep::Channel::Io::Ok) {
+      ::kill(net_pid_, SIGKILL);
     }
 
-    std::int64_t deadline = std::min(next_sample_, next_heartbeat_);
-    if (phase_ == Phase::AwaitAck) deadline = std::min(deadline, hello_deadline_);
-    if (phase_ == Phase::Active) deadline = std::min(deadline, next_inventory_);
-    std::int64_t wait = std::clamp<std::int64_t>(deadline - now, 0, 1000);
-    if (phase_ == Phase::Active && !outbox_.empty()) wait = std::min<std::int64_t>(wait, 100);
-    if (conn_->has_buffered()) wait = 0;
+    std::int64_t wait = std::clamp<std::int64_t>(std::min(next_sample_, next_drain_) - now, 0, 1000);
+    if (!net_) wait = std::min<std::int64_t>(wait, std::max<std::int64_t>(0, net_next_start_ - now));
 
     std::vector<pollfd> pfds;
     std::vector<std::uint16_t> ids;
-    pfds.push_back({conn_->fd(), POLLIN, 0});
-    if (conn_->want_pollout()) pfds[0].events |= POLLOUT;
+    std::size_t first_chan = 0;
+    if (net_) {
+      pfds.push_back({net_->fd(), static_cast<short>(POLLIN | (net_->want_write() ? POLLOUT : 0)), 0});
+      first_chan = 1;
+    }
     /* Terminal output is read only while the link keeps up; otherwise the
        SSH window and the socketpair buffer push back on the shell. */
-    const bool room = conn_->queued() < kConnHighWater;
+    const bool room = link_backlog() < kConnHighWater;
     for (auto& [cid, ch] : chans_) {
       short ev = room ? POLLIN : 0;
       if (ch.woff < ch.wbuf.size()) ev |= POLLOUT;
       pfds.push_back({ch.fd, ev, 0});
       ids.push_back(cid);
     }
-    int r = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), static_cast<int>(wait));
+    const int r = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), static_cast<int>(std::min<std::int64_t>(wait, 1000)));
     if (r < 0) {
       if (errno == EINTR) continue;
-      disconnect("poll failed", backoff_ms(attempt_++, jitter()));
+      log::warn("poll failed: ", std::strerror(errno));
+      ::poll(nullptr, 0, 100);
       continue;
     }
-    if (r == 0 && !conn_->has_buffered()) continue;
-    if (pfds[0].revents & (POLLERR | POLLNVAL)) {
-      disconnect("socket error", backoff_ms(attempt_++, jitter()));
-      continue;
-    }
-    if (!ids.empty()) service_channels(pfds, ids);
-    if (pfds[0].revents == 0 && !conn_->has_buffered()) continue;
-
-    auto io = conn_->read_into(reader_);
-    if (io == Link::Io::Closed || io == Link::Io::Error) {
-      std::string e = conn_->error().empty() ? "connection closed by server" : conn_->error();
-      disconnect(e, backoff_ms(attempt_++, jitter()));
-      continue;
-    }
+    if (r == 0) continue;
     now = mono_ms();
-    proto::Frame f;
-    for (;;) {
-      auto st = reader_.next(f);
-      if (st == proto::FrameReader::Status::NeedMore) break;
-      if (st == proto::FrameReader::Status::Error) {
-        disconnect("bad frame from server", backoff_ms(attempt_++, jitter()));
-        break;
+    if (net_ && (pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
+      const auto io = net_->read_some();
+      proto::Frame f;
+      for (;;) {
+        const auto st = net_->next(f);
+        if (st == proto::FrameReader::Status::NeedMore) break;
+        if (st == proto::FrameReader::Status::Error) {
+          /* A broken stream from net is a broken net. */
+          log::error("privsep: bad frame from net; ending it");
+          ::kill(net_pid_, SIGKILL);
+          break;
+        }
+        handle_net_frame(f, now);
+        if (!net_) break;
       }
-      last_rx_ = now;
-      handle_frame(f, now);
-      if (!conn_) break;
+      if (io != privsep::Channel::Io::Ok && net_) {
+        /* Its exit is reaped by check_net; until then nothing goes to it. */
+        if (link_active()) link_lost();
+        net_.reset();
+        net_phase_ = "down";
+      }
     }
+    if (!ids.empty()) service_channels(pfds, first_chan, ids);
   }
 
   /* A clean stop is said before the link goes (D219): without it the
-     server raises agent.silent when memforensics enforce was on. Sent
-     direct, not through the outbox, so it is never spooled. */
-  if (phase_ == Phase::Active && conn_) {
+     server raises agent.silent when memforensics enforce was on. */
+  if (link_active()) {
     json ev = {{"ts", wall_ms()},
                {"category", "agent"},
                {"type", "agent.stop"},
                {"severity", 1},
                {"fields", {{"reason", "service stop"}, {"agent_version", kAgentVersion}}},
                {"raw", "eclipse-agent stopping on request"}};
-    json msg = {{"seq", next_seq_++}, {"events", json::array({ev})}};
-    send(proto::kChanTelemetry, proto::Type::Events, msg.dump());
+    send_private(privsep::Msg::Batch, privsep::batch_payload(true, 1, 1, json::array({ev}).dump()));
   }
   close_all_channels("agent stopping");
   dying_.clear();
   if (guard_) guard_->stop();
   if (hub_) hub_->stop();
-  /* Warnings not yet acked wait on disk for the next start (D159). */
-  spool_unacked();
+  stop_net();
   if (state_) state_->flush();
-  if (conn_) {
-    conn_->flush();
-    conn_->shutdown();
-    conn_.reset();
-  }
+  ledger_.flush();
   log::info("eclipse-agent stopped");
   return 0;
 }
@@ -888,7 +932,7 @@ void Session::open_channel(const json& req) {
     if (!ok) log::warn("refused channel ", id, ": ", err);
   };
   const auto& o = cfg_.emergency_ssh;
-  if (phase_ != Phase::Active) return reply(false, "agent is not active");
+  if (!link_active()) return reply(false, "agent is not active");
   if (id <= proto::kChanTelemetry) return reply(false, "invalid channel number");
   if (str_field(req, "kind") != "ssh") return reply(false, "unsupported channel kind");
   if (!o.enabled) return reply(false, "emergency ssh is disabled on this agent");
@@ -924,7 +968,7 @@ void Session::close_channel(std::uint16_t id, const std::string& reason, bool no
     ch.srv->request_stop();
     dying_.push_back(std::move(ch.srv));
   }
-  if (notify && conn_) {
+  if (notify && net_) {
     send(proto::kChanControl, proto::Type::ChanClose, json{{"channel", id}, {"reason", reason}}.dump());
   }
   log::info("emergency ssh channel ", id, " closed: ", reason);
@@ -969,10 +1013,11 @@ void Session::channel_input(std::uint16_t id, const std::string& data) {
   if (!flush_channel(ch)) close_channel(id, "session ended", true);
 }
 
-void Session::service_channels(const std::vector<pollfd>& pfds, const std::vector<std::uint16_t>& ids) {
+void Session::service_channels(const std::vector<pollfd>& pfds, std::size_t first,
+                               const std::vector<std::uint16_t>& ids) {
   std::string buf;
   for (std::size_t i = 0; i < ids.size(); ++i) {
-    const short rev = pfds[i + 1].revents;
+    const short rev = pfds[first + i].revents;
     if (rev == 0) continue;
     auto it = chans_.find(ids[i]);
     if (it == chans_.end()) continue;
@@ -1001,11 +1046,37 @@ void Session::reap_dying() {
 }
 
 void Session::handle_command(const json& cmd) {
-  const std::string id = str_field(cmd, "id");
-  const std::string name = str_field(cmd, "name");
-  if (id.empty() || id.size() > kMaxCommandIdLen) return;
-  auto a = cmd.find("args");
-  const json args = a != cmd.end() && a->is_object() ? *a : json::object();
+  const std::string outer_id = str_field(cmd, "id");
+  const std::string outer_name = str_field(cmd, "name");
+  if (outer_id.empty() || outer_id.size() > kMaxCommandIdLen) return;
+  std::string id = outer_id;
+  const std::string& name = outer_name;
+  json args = json::object();
+  const bool signed_cmd = privsep::needs_signature(outer_name);
+  if (signed_cmd) {
+    /* Net carried this frame and may have made it up: only the server's
+       signature makes it a command (D265, D282). */
+    auto c = privsep::check_command(cmd, keys_.key(), id_.agent_id, wall_sec());
+    if (c.verdict == privsep::Verdict::Ok && c.env.id != outer_id) c.verdict = privsep::Verdict::Malformed;
+    if (c.verdict != privsep::Verdict::Ok) {
+      reject_command(outer_id, outer_name, c.verdict);
+      return;
+    }
+    if (auto seen = ledger_.find(id)) {
+      /* Sent again after a reconnect, or replayed: the stored answer, never
+         a second run. A command still running answers when it ends. */
+      if (!seen->empty()) send(proto::kChanControl, proto::Type::CommandResult, *seen);
+      log::info("command ", collectors::printable(name, 64), " (", collectors::printable(id, 64),
+                ") was already run; ", seen->empty() ? "still running" : "sent its result again");
+      return;
+    }
+    args = std::move(c.env.args);
+    ledger_.record(id, "", c.env.expires_at + privsep::kSkewSec, wall_sec());
+    ledger_.flush();
+  } else {
+    auto a = cmd.find("args");
+    if (a != cmd.end() && a->is_object()) args = *a;
+  }
   std::string error;
   json data;
   if (actions::Runner::handles(name)) {
@@ -1067,7 +1138,12 @@ void Session::handle_command(const json& cmd) {
   } else if (!data.is_null()) {
     res["data"] = std::move(data);
   }
-  send(proto::kChanControl, proto::Type::CommandResult, res.dump());
+  const std::string out = res.dump();
+  if (signed_cmd) {
+    ledger_.record(id, out, 0, wall_sec());
+    ledger_.flush();
+  }
+  send(proto::kChanControl, proto::Type::CommandResult, out);
   log::info("command ", collectors::printable(name, 64), " (", collectors::printable(id, 64),
             "): ", error.empty() ? std::string("ok") : error);
 }
@@ -1133,7 +1209,9 @@ json Session::master_set(const json& args, std::string& error) {
                                 : "emergency master password rotated"));
   master_mtime_ = master_->mtime();
   inventory_dirty_ = true;
+  send_hello_info();
   return master_->info();
 }
 
 }
+

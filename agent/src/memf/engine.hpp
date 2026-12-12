@@ -146,4 +146,16 @@ struct EventKind {
 };
 EventKind event_kind(bool acts, bool storm);
 
+/* ---- the auth chain (D228, PLAN 14.19 stage 2) ---- */
+
+/* The program names that are never frozen, killed or blocked, nor their
+   descendants: sshd, sshd-session, sudo, su, runuser, login, pkexec and the
+   agent. PID 1 (systemd) is protected as pid 1, not by name: every process
+   has it as an ancestor, so a name match there would exempt everything. */
+bool auth_chain_name(std::string_view comm);
+
+/* True when pid, or an ancestor of it below PID 1, has an auth-chain name.
+   The walk reads proc_root/PID/stat and proc_root/PID/comm, at most 64 levels. */
+bool in_auth_chain(const std::string& proc_root, int pid);
+
 }

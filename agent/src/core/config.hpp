@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include <cstdint>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -265,6 +267,8 @@ struct MemforensicsOptions {
      what enforce would have done. enforce: also deny and kill (23b). */
   std::string mode = "shadow";
   int freeze_max_ms = 250;          /* a frozen process is resumed by then */
+  int deadman_grace_sec = 30;       /* the dead-man switch resumes a frozen process
+                                       this long after its deadline (D248) */
   int max_dump_bytes = 65536;       /* bytes of the flagged region kept */
   int max_actions_per_minute = 10;  /* freezes on weak-signal combinations */
   int scan_interval_sec = 5;        /* the tier C /proc scanner */
@@ -284,6 +288,10 @@ struct MemforensicsOptions {
      [PORT,PORT]", for example "php8.2-fpm 10.0.0.5 5432". A service with
      no line is reported only. */
   std::vector<std::string> egress_allow;
+  /* S3 exemptions (PLAN 23d): executable path -> local TCP ports whose
+     sockets it may hold on fd 0 to 2. The default is sshd's accepted
+     connection on 22; {} turns the exemption off. */
+  std::map<std::string, std::vector<std::uint16_t>> socket_exempt = {{"/usr/sbin/sshd", {22}}};
   /* Heavy load (D158): keep enforcing, or behave as shadow at or above
      shadow_level. Only a schedule window or a manual set may do it, unless
      shadow_on_auto also lets the automatic level do it. */

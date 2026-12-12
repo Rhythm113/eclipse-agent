@@ -16,11 +16,17 @@
  *   eclipse-agent install-service
  *   eclipse-agent setup [--config PATH] [--no-start]
  *   eclipse-agent master status|set|clear [--config PATH] [--stdin]
+ *   eclipse-agent status [--config PATH]
+ *   eclipse-agent privsep-test [--config PATH]
  *   eclipse-agent version
  *
  * The agent opens no listening sockets. All traffic is an outbound TLS 1.3
  * connection to the Eclipse server with a client certificate, or (transport
  * wss) a WebSocket over HTTPS carrying an end-to-end secure channel.
+ *
+ * Since PLAN 14.23 "run" is the root broker; it starts the link as a
+ * separate process ("child net", user eclipse-net) that holds no
+ * capability, and acts only on commands the server signed.
  */
 
 #include <openssl/crypto.h>
@@ -31,6 +37,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -49,6 +56,10 @@
 #include "core/state.hpp"
 #include "embedded.hpp"
 #include "enroll/enroll.hpp"
+#include "memf/deadman.hpp"
+#include "privsep/netproc.hpp"
+#include "privsep/sandbox.hpp"
+#include "privsep/selftest.hpp"
 #include "setup/wizard.hpp"
 #include "ssh/master.hpp"
 #include "transport/session.hpp"
@@ -71,10 +82,14 @@ void usage(FILE* out) {
                "  eclipse-agent enroll --transport tls|wss|auto [--server HOST:PORT] [--ws-url URL]\n"
                "                       [--server-key ed25519:KEY] --token TOKEN --ca-fingerprint SHA256:HEX ...\n"
                "  eclipse-agent forget [--config PATH]\n"
+               "  eclipse-agent deadman [--config PATH]   (the dead-man switch, run by its timer)\n"
                "  eclipse-agent db-cleanup [--config PATH] [--all]\n"
                "  eclipse-agent install-service\n"
+               "  eclipse-agent ensure-users   (creates eclipse-net and eclipse-script; run by the unit)\n"
                "  eclipse-agent setup [--config PATH] [--no-start]\n"
                "  eclipse-agent master status|set|clear [--config PATH] [--stdin]\n"
+               "  eclipse-agent status [--config PATH]\n"
+               "  eclipse-agent privsep-test [--config PATH]\n"
                "  eclipse-agent version\n"
                "\n"
                "The enrollment token may also be given in ECLIPSE_ENROLL_TOKEN so it does not\n"
@@ -90,6 +105,11 @@ void usage(FILE* out) {
                "for the password twice on the terminal (or reads one line with --stdin)\n"
                "and stores only its Argon2id hash. The running agent uses it from the\n"
                "next login attempt on and reports the change to the server.\n"
+               "\n"
+               "status shows the broker (root) and the net process (eclipse-net): uid,\n"
+               "capabilities, no-new-privs, seccomp and namespaces, the link and whether\n"
+               "a server command key is pinned. privsep-test runs attacks from inside the\n"
+               "net sandbox and exits 0 only when every one of them failed.\n"
                "\n"
                "setup asks about every setting of agent.conf, part by part, and writes it.\n"
                "Type p at any question to pause; the answers are kept (passwords excepted)\n"
@@ -272,48 +292,39 @@ int cmd_forget(const std::vector<std::string>& args) {
   return eclipse::enroll::forget(cfg);
 }
 
-/* Whether /etc/passwd has the user; getent is not on every host. */
-bool passwd_has(const std::string& user) {
-  auto text = eclipse::fs::read_file("/etc/passwd", 4u << 20);
-  if (!text) return false;
-  const std::string want = user + ":";
-  std::size_t at = 0;
-  while (at < text->size()) {
-    if (text->compare(at, want.size(), want) == 0) return true;
-    auto nl = text->find('\n', at);
-    if (nl == std::string::npos) break;
-    at = nl + 1;
+/* The dead-man switch (PLAN 14.19 D248, docs/MEMFORENSICS.md 4.2). Run by
+   eclipse-agent-deadman.timer every 10 s as root. It prints only when it
+   resumed something, because a quiet run is the normal case. */
+int cmd_deadman(const std::vector<std::string>& args) {
+  std::vector<std::pair<std::string, std::string>> flags;
+  if (!parse_flags(args, {"--config"}, {}, flags)) return 2;
+  std::string path = eclipse::kDefaultConfigPath;
+  for (const auto& [k, v] : flags) {
+    if (k == "--config") path = v;
   }
-  return false;
+  eclipse::Config cfg;
+  try {
+    cfg = eclipse::load_config(path);
+  } catch (const std::exception& e) {
+    (void)std::fprintf(stderr, "config: %s\n", e.what());
+    return 1;
+  }
+  eclipse::memf::DeadmanInput in;
+  in.state_dir = cfg.state_dir;
+  in.proc_root = "/proc";
+  in.now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::system_clock::now().time_since_epoch())
+                  .count();
+  in.grace_ms = 1000LL * cfg.memforensics.deadman_grace_sec;
+  const auto r = eclipse::memf::run_deadman(in);
+  if (r.released || r.parents || r.gone) {
+    eclipse::log::warn("deadman: the agent stopped heartbeating; resumed ", r.released, " frozen process(es) and ",
+                       r.parents, " parent(s), ", r.gone, " already gone");
+  }
+  return 0;
 }
 
-std::string first_file(std::initializer_list<const char*> paths) {
-  for (const char* p : paths) {
-    if (eclipse::fs::exists(p)) return p;
-  }
-  return "";
-}
-
-/* A system user with its own group and no login: useradd from shadow
-   (Debian, RHEL, SUSE), else busybox addgroup and adduser (Alpine). */
-bool create_system_user(const std::string& user, const std::string& comment) {
-  std::string shell = first_file({"/usr/sbin/nologin", "/sbin/nologin"});
-  if (shell.empty()) shell = "/bin/false";
-  const std::string useradd = first_file({"/usr/sbin/useradd", "/sbin/useradd"});
-  if (!useradd.empty()) {
-    (void)eclipse::proc::run({useradd, "--system", "--no-create-home", "--home-dir", "/nonexistent", "--shell", shell,
-                              "--user-group", "--comment", comment, user},
-                             30000);
-    return passwd_has(user);
-  }
-  const std::string addgroup = first_file({"/usr/sbin/addgroup", "/sbin/addgroup", "/bin/addgroup"});
-  const std::string adduser = first_file({"/usr/sbin/adduser", "/sbin/adduser", "/bin/adduser"});
-  if (addgroup.empty() || adduser.empty()) return false;
-  (void)eclipse::proc::run({addgroup, "-S", user}, 30000);
-  (void)eclipse::proc::run({adduser, "-S", "-D", "-H", "-h", "/nonexistent", "-s", shell, "-G", user, "-g", comment, user},
-                           30000);
-  return passwd_has(user);
-}
+bool passwd_has(const std::string& user) { return eclipse::privsep::find_account(user).has_value(); }
 
 int cmd_install_service() {
   /* OpenRC hosts (Alpine) get the init script, every other host the
@@ -348,11 +359,20 @@ int cmd_install_service() {
        unprivileged user they run as unless a sidecar names another. */
     eclipse::fs::ensure_dir(conf_dir + "/scripts.d", 0700);
     if (!passwd_has("eclipse-script")) {
-      if (create_system_user("eclipse-script", "Eclipse custom scripts")) {
+      if (eclipse::privsep::create_system_user("eclipse-script", "Eclipse custom scripts")) {
         std::printf("created user eclipse-script\n");
       } else {
         (void)std::fprintf(stderr, "install-service: could not create user eclipse-script; scripts that run as it "
                                    "are refused until it exists\n");
+      }
+    }
+    /* PLAN 14.23 D276: the user the link runs as. */
+    if (!passwd_has(eclipse::privsep::kNetUser)) {
+      if (eclipse::privsep::create_system_user(eclipse::privsep::kNetUser, "Eclipse agent network side")) {
+        std::printf("created user %s\n", eclipse::privsep::kNetUser);
+      } else {
+        (void)std::fprintf(stderr, "install-service: could not create user %s; the agent tries again when it starts\n",
+                           eclipse::privsep::kNetUser);
       }
     }
   } catch (const std::exception& e) {
@@ -498,6 +518,56 @@ int cmd_master(const std::vector<std::string>& args) {
   return 2;
 }
 
+/* Creates the users the agent runs parts of itself as (eclipse-net,
+   eclipse-script) when they are missing. The systemd unit runs it outside
+   its sandbox before the agent starts, because /etc is read-only inside
+   (PLAN 14.23 D276). */
+int cmd_ensure_users() {
+  if (::geteuid() != 0) {
+    (void)std::fprintf(stderr, "ensure-users must run as root\n");
+    return 2;
+  }
+  int rc = 0;
+  for (const auto& [user, comment] : {std::pair<const char*, const char*>{eclipse::privsep::kNetUser, "Eclipse agent network side"},
+                                      {"eclipse-script", "Eclipse custom scripts"}}) {
+    if (passwd_has(user)) continue;
+    if (eclipse::privsep::create_system_user(user, comment)) {
+      std::printf("created user %s\n", user);
+    } else {
+      (void)std::fprintf(stderr, "could not create user %s\n", user);
+      rc = 1;
+    }
+  }
+  return rc;
+}
+
+/* Commands that only read the config: status, privsep-test. */
+bool config_from(const std::vector<std::string>& args, eclipse::Config& cfg) {
+  std::vector<std::pair<std::string, std::string>> flags;
+  if (!parse_flags(args, {"--config"}, {}, flags)) return false;
+  std::string path = eclipse::kDefaultConfigPath;
+  for (const auto& [k, v] : flags) {
+    if (k == "--config") path = v;
+  }
+  try {
+    cfg = eclipse::load_config(path);
+  } catch (const std::exception& e) {
+    (void)std::fprintf(stderr, "config: %s\n", e.what());
+    return false;
+  }
+  return true;
+}
+
+/* The processes the broker starts (PLAN 14.23). Not for people: fd 3 must
+   be the broker channel. */
+int cmd_child(const std::vector<std::string>& args) {
+  install_signals();
+  if (args.size() == 2 && args[0] == "net") return eclipse::privsep::net_main(args[1], g_stop);
+  if (args.size() == 1 && args[0] == "attack") return eclipse::privsep::attack_main();
+  (void)std::fprintf(stderr, "child: started by the agent itself\n");
+  return 2;
+}
+
 int cmd_setup(const std::vector<std::string>& args) {
   std::vector<std::pair<std::string, std::string>> flags;
   if (!parse_flags(args, {"--config"}, {"--no-start"}, flags)) return 2;
@@ -536,10 +606,18 @@ int main(int argc, char** argv) {
     if (cmd == "run") return cmd_run(args);
     if (cmd == "enroll") return cmd_enroll(args);
     if (cmd == "forget") return cmd_forget(args);
+    if (cmd == "deadman") return cmd_deadman(args);
     if (cmd == "db-cleanup") return cmd_db_cleanup(args);
     if (cmd == "install-service") return cmd_install_service();
     if (cmd == "master") return cmd_master(args);
     if (cmd == "setup") return cmd_setup(args);
+    if (cmd == "child") return cmd_child(args);
+    if (cmd == "ensure-users") return cmd_ensure_users();
+    if (cmd == "status" || cmd == "privsep-test") {
+      eclipse::Config cfg;
+      if (!config_from(args, cfg)) return 1;
+      return cmd == "status" ? eclipse::privsep::print_status(cfg) : eclipse::privsep::privsep_test(cfg);
+    }
     if (cmd == "version" || cmd == "--version") {
       std::printf("eclipse-agent %s (protocol %d)\n", eclipse::kAgentVersion, eclipse::kProtocolVersion);
       return 0;

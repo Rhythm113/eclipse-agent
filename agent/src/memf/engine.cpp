@@ -13,6 +13,10 @@
 
 #include <algorithm>
 #include <cstring>
+#include <fstream>
+#include <iterator>
+#include <set>
+#include <sstream>
 
 #include "collectors/audit.hpp"
 #include "memf_events.h"
@@ -515,6 +519,51 @@ EventKind event_kind(bool acts, bool storm) {
   if (storm) return {"rce.storm", 8};
   if (acts) return {"rce.intercepted", 9};
   return {"rce.suspect", 6};
+}
+
+bool auth_chain_name(std::string_view comm) {
+  static const std::set<std::string_view> names = {"sshd", "sshd-session", "sudo", "su",
+                                                   "runuser", "login", "pkexec", "eclipse-agent"};
+  return names.count(comm) > 0;
+}
+
+namespace {
+
+/* The text of one small /proc file, or "" when it cannot be read. */
+std::string read_small(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return {};
+  std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  return text;
+}
+
+/* The parent pid in /proc/PID/stat, or 0. The comm field may hold spaces and
+   parentheses, so the fields are read after the last ')'. */
+int parent_of(const std::string& stat) {
+  const auto close = stat.rfind(')');
+  if (close == std::string::npos) return 0;
+  std::istringstream in(stat.substr(close + 1));
+  char state = 0;
+  int ppid = 0;
+  if (!(in >> state >> ppid)) return 0;
+  return ppid;
+}
+
+}
+
+bool in_auth_chain(const std::string& proc_root, int pid) {
+  constexpr int kMaxLevels = 64;
+  int cur = pid;
+  for (int level = 0; level < kMaxLevels && cur > 1; ++level) {
+    const std::string base = proc_root + "/" + std::to_string(cur);
+    std::string comm = read_small(base + "/comm");
+    while (!comm.empty() && (comm.back() == '\n' || comm.back() == ' ')) comm.pop_back();
+    if (auth_chain_name(comm)) return true;
+    const int ppid = parent_of(read_small(base + "/stat"));
+    if (ppid <= 0 || ppid == cur) return false;
+    cur = ppid;
+  }
+  return false;
 }
 
 }

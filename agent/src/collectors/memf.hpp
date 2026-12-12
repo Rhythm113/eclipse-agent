@@ -132,6 +132,8 @@ class MemfCollector : public Collector {
   const std::set<std::uint32_t>& web_uids() const { return web_uids_; }
   /* The mode in force: enforce behaves as shadow while the load guard
      says so (D158). */
+  /* D234: true while a configured enforce is withdrawn (it runs as shadow). */
+  bool enforce_withdrawn() const;
   std::uint32_t effective_mode() const;
 
  private:
@@ -147,6 +149,11 @@ class MemfCollector : public Collector {
 
   void start(std::int64_t wall_ms, Sink& sink);
   void recover(std::int64_t wall_ms, Sink& sink);
+  /* Ledger entries for a process the agent froze, and for its parent. */
+  void freeze_record(int pid, std::uint64_t start, std::int64_t wall_ms);
+  /* Releases a frozen child's ledger entries; resumes its parent when no
+     other entry needs it stopped. */
+  void unledger_child(int pid, std::uint64_t start);
   void refresh_protected(std::int64_t wall_ms);
   void open_audit();
   void close_audit();
@@ -160,6 +167,7 @@ class MemfCollector : public Collector {
   bool apply_control(std::int64_t wall_ms);
   void housekeeping(std::int64_t wall_ms, Sink& sink);
   void refresh_jit(std::int64_t wall_ms);
+  void refresh_socket_exempt(std::int64_t wall_ms);
   void refresh_egress(std::int64_t wall_ms);
   void net_hit(const memf::Hit& h, char tier, std::int64_t wall_ms, Sink& sink);
   void count_net(const memf::Hit& h);
@@ -188,6 +196,8 @@ class MemfCollector : public Collector {
   std::shared_ptr<memf::Control> control_;
   std::uint64_t control_gen_ = 0;
   std::string base_mode_;
+  /* Where mode_ came from: "agent.conf" or "server (memf-control.json)". */
+  std::string mode_source_ = "agent.conf";
   std::vector<std::string> base_egress_;
   bool probe_set_ = false;
   bool no_audit_ = false;
@@ -199,6 +209,8 @@ class MemfCollector : public Collector {
   memf::BundleStore store_;
   memf::Enforcer enforcer_;
   bool unclean_stop_ = false;
+  /* Wall ms of the last heartbeat file write (D248). */
+  std::int64_t heartbeat_at_ = 0;
 
   std::set<std::uint32_t> web_uids_;
   std::vector<std::string> web_users_found_;
@@ -208,6 +220,8 @@ class MemfCollector : public Collector {
   std::vector<std::pair<std::uint64_t, std::uint32_t>> kill_threaded_ino_;
   std::vector<std::pair<std::uint64_t, std::uint32_t>> jit_ino_;
   std::int64_t jit_at_ = 0;
+  std::vector<memf::SocketExempt> socket_exempt_; /* what the kernel holds (PLAN 23d) */
+  std::int64_t sx_at_ = 0;
 
   /* housekeeping */
   std::int64_t links_at_ = 0;

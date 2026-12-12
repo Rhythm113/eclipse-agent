@@ -2,8 +2,17 @@
  * Eclipse - Security Operations Center
  * Author: Rhythm113
  *
- * Memforensics enforce (Phase 23b, PLAN 14.4 and 14.14). When a hit acts
- * in enforce mode the agent, after the evidence is collected:
+ * Memforensics enforce (Phase 23b, PLAN 14.4 and 14.14).
+ *
+ * STATUS (PLAN 14.18, D234): automatic enforcement is WITHDRAWN. kAutoEnforce
+ * is false, so no process is killed, no socket is ended and no address is
+ * blocked automatically, whatever the configured mode says. A configured
+ * enforce runs as shadow. The description below is the design the kill path
+ * returns to: only through the admin approval flow (PLAN 14.19, stage 5) and
+ * the measured targets (D247). Kills then need an admin's approval, never
+ * an automatic decision.
+ *
+ * The design, when the kill path is in use, is: after the evidence is collected:
  *
  *   1. ends the attacker's TCP connections with SOCK_DESTROY, inside the
  *      process's own network namespace (a container's sockets are not in
@@ -110,6 +119,13 @@ struct EnforceRequest {
   bool soft = false;
 };
 
+/* D234 / PLAN 14.18: automatic enforcement is withdrawn. While this is false
+   a configured enforce runs as shadow in userspace and in the kernel, and no
+   process is killed and no address is blocked. The kill path comes back only
+   with the admin approval flow (PLAN 14.19, stage 5) and the measured targets
+   (D247). Set it to true only in code that has that flow. */
+inline constexpr bool kAutoEnforce = false;
+
 class Enforcer {
  public:
   Enforcer(std::string proc_root, const std::string& state_dir, std::string nft = "/usr/sbin/nft");
@@ -122,6 +138,9 @@ class Enforcer {
   nlohmann::json act(const EnforceRequest& req, std::int64_t now_ms);
   /* Drops expired blocks from the file. */
   void expire(std::int64_t now_ms);
+  /* D234: clears every saved block and the nft table. Used while enforce is
+     withdrawn, so an earlier enforce run leaves nothing behind. */
+  void withdraw();
   nlohmann::json status(std::int64_t now_ms) const;
   std::size_t blocks() const { return blocks_.size(); }
 

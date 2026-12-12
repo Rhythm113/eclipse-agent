@@ -357,6 +357,7 @@ void parse_memforensics(const json& j, MemforensicsOptions& out) {
     throw ConfigError(w("mode") + " must be off, shadow or enforce");
   }
   get_i("freeze_max_ms", 20, 5000, out.freeze_max_ms);
+  get_i("deadman_grace_sec", 10, 600, out.deadman_grace_sec);
   get_i("max_dump_bytes", 0, 1048576, out.max_dump_bytes);
   get_i("max_actions_per_minute", 1, 1000, out.max_actions_per_minute);
   get_i("scan_interval_sec", 1, 3600, out.scan_interval_sec);
@@ -381,6 +382,34 @@ void parse_memforensics(const json& j, MemforensicsOptions& out) {
       }
     }
     if (words < 2 || words > 3) throw ConfigError(w("egress_allow") + " lines must be \"SERVICE DEST[/LEN] [PORTS]\"");
+  }
+  /* socket_exempt (PLAN 23d): {"/abs/path": [ports]}. {} turns it off; a
+     key that is absent keeps the default (sshd on 22). */
+  if (auto it = j.find("socket_exempt"); it != j.end() && !it->is_null()) {
+    if (!it->is_object() || it->size() > 16) {
+      throw ConfigError(w("socket_exempt") + " must be an object of at most 16 programs");
+    }
+    std::map<std::string, std::vector<std::uint16_t>> m;
+    for (const auto& el : it->items()) {
+      const std::string& path = el.key();
+      const json& ports = el.value();
+      if (path.empty() || path.front() != '/' || path.size() > 256) {
+        throw ConfigError(w("socket_exempt") + " keys must be absolute paths of at most 256 bytes");
+      }
+      if (!ports.is_array() || ports.empty() || ports.size() > 8) {
+        throw ConfigError(w("socket_exempt") + " values must be lists of 1 to 8 ports");
+      }
+      std::vector<std::uint16_t> v;
+      for (const auto& p : ports) {
+        if (!p.is_number_integer()) throw ConfigError(w("socket_exempt") + " ports must be whole numbers");
+        const long long n = p.get<long long>();
+        if (n < 1 || n > 65535) throw ConfigError(w("socket_exempt") + " ports must be 1 to 65535");
+        const auto port = static_cast<std::uint16_t>(n);
+        if (std::find(v.begin(), v.end(), port) == v.end()) v.push_back(port);
+      }
+      m[path] = std::move(v);
+    }
+    out.socket_exempt = std::move(m);
   }
   get_string(j, "under_load", out.under_load);
   if (out.under_load != "keep" && out.under_load != "shadow") {

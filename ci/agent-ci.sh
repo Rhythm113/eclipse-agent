@@ -38,12 +38,14 @@
  *                 the server units: mount server/packaging and name it)
  *   UNIT_LIMITS   NAME=SCORE pairs (default eclipse-firstboot.service=7.5,
  *                 a one-shot setup run as full root, and
- *                 eclipse-agent.service=4.5, whose EDR probes need bpf and
- *                 perf_event_open, and eclipse-update.service=7.0, which
+ *                 eclipse-agent.service=5.1, whose EDR probes need bpf and
+ *                 perf_event_open and whose broker starts the net process
+ *                 in its own namespaces as another user (D294), and
+ *                 eclipse-update.service=7.0, which
  *                 installs packages with apt-get, and eclipse-network.service=7.0,
  *                 which runs netplan and ufw, and
- *                 eclipse-agent-reduced.service=7.0, the unit for systemd
- *                 older than 239, which has no syscall filter); others
+ *                 eclipse-agent-reduced.service=7.1, the unit for systemd
+ *                 older than 239, which has no syscall filter (D294)); others
  *                 must score <= 4.0.
  *                 .path units are verified only (they have no score)
  */
@@ -54,7 +56,7 @@ SRC=${SRC:-/src}
 WORK=${WORK:-/work}
 FUZZ_SECONDS=${FUZZ_SECONDS:-600}
 FUZZ_JOBS=${FUZZ_JOBS:-$(nproc)}
-UNIT_LIMITS=${UNIT_LIMITS:-eclipse-firstboot.service=7.5 eclipse-agent.service=4.5 eclipse-update.service=7.0 eclipse-network.service=7.0 eclipse-agent-reduced.service=7.0}
+UNIT_LIMITS=${UNIT_LIMITS:-eclipse-firstboot.service=7.5 eclipse-agent.service=5.1 eclipse-update.service=7.0 eclipse-network.service=7.0 eclipse-agent-reduced.service=7.1}
 JOBS=${JOBS:-$(nproc)}
 
 export ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=1:abort_on_error=1:strict_string_checks=1:detect_stack_use_after_return=1}

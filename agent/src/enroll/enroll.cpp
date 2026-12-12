@@ -7,6 +7,8 @@
 
 #include "enroll/enroll.hpp"
 
+#include <unistd.h>
+
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +21,7 @@
 #include "collectors/system.hpp"
 #include "core/fsutil.hpp"
 #include "core/log.hpp"
+#include "privsep/envelope.hpp"
 #include "transport/frame.hpp"
 #include "transport/pki.hpp"
 #include "transport/tls.hpp"
@@ -372,6 +375,28 @@ int run(const Options& opts) {
     fs::write_file_atomic(state_file, st.dump(2) + "\n", 0600);
   } catch (const std::exception& e) {
     return fail(std::string("write state: ") + e.what());
+  }
+  /* PLAN 14.23 D283: the command key the broker checks commands with.
+     A new enrollment forgets the old key and the ids already run (a new
+     server numbers its commands from 1 again). */
+  {
+    const std::string broker = fs::join(dir, "broker");
+    (void)::unlink(fs::join(broker, "keys.json").c_str());
+    (void)::unlink(fs::join(broker, "ledger.json").c_str());
+    json r = json::parse(resp.payload, nullptr, false);
+    const std::string ck = r.is_object() ? str_field(r, "command_key") : std::string();
+    const std::string sig = r.is_object() ? str_field(r, "command_key_sig") : std::string();
+    if (!ck.empty()) {
+      auto raw = esc::parse_key(ck);
+      std::string kerr;
+      if (!raw || (!server_pk.empty() && !privsep::check_command_key(server_pk, *raw, sig))) {
+        std::printf("warning: the server's command key is not signed by its link key; host actions stay refused\n");
+      } else if (!privsep::KeyStore(fs::join(broker, "keys.json")).store_from_enroll(ck, sig, kerr)) {
+        std::printf("warning: cannot store the server command key: %s\n", kerr.c_str());
+      }
+    } else {
+      std::printf("note: this server does not sign commands; host actions and setters are refused until it does\n");
+    }
   }
   /* --transport tls leaves the config alone (ws_url is kept in
      enrollment.json); a WebSocket enrollment sets wss, auto sets auto. */

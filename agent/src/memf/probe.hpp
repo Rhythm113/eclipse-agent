@@ -47,6 +47,20 @@ struct JitInode {
   std::uint32_t dev = 0;
 };
 
+/* An S3 exemption (PLAN 23d): a TCP socket on local port `port` may sit on
+   fd 0 to 2 when its program is the executable with this inode and device. */
+struct SocketExempt {
+  std::uint64_t ino = 0;
+  std::uint32_t dev = 0;
+  std::uint16_t port = 0;
+  bool operator==(const SocketExempt& o) const { return ino == o.ino && dev == o.dev && port == o.port; }
+  bool operator<(const SocketExempt& o) const {
+    if (ino != o.ino) return ino < o.ino;
+    if (dev != o.dev) return dev < o.dev;
+    return port < o.port;
+  }
+};
+
 /* A process the kernel stopped and the agent has not resumed yet. */
 struct FrozenEntry {
   std::uint32_t pid = 0;
@@ -122,6 +136,11 @@ class Probe {
   /* Programs whose threaded processes may still be killed (D169). */
   virtual bool set_kill_threaded(const std::vector<JitInode>& inodes) {
     (void)inodes;
+    return true;
+  }
+  /* Replaces the S3 exemptions (PLAN 23d). */
+  virtual bool set_socket_exempt(const std::vector<SocketExempt>& entries) {
+    (void)entries;
     return true;
   }
   /* The longest a process stays stopped before the watchdog resumes it. */

@@ -34,4 +34,5 @@ depend() {
 start_pre() {
   checkpath --directory --mode 0700 --owner root:root /var/lib/eclipse-agent
   checkpath --directory --mode 0700 --owner root:root /etc/eclipse-agent
+  /usr/sbin/eclipse-agent ensure-users || true
 }

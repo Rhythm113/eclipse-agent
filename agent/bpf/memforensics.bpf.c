@@ -173,6 +173,7 @@ struct in6_addr___mf {
 struct sock_common {
   __be32 skc_daddr;
   __be16 skc_dport;
+  __u16 skc_num; /* local port, host order (PLAN 23d S3 exemption) */
   unsigned short skc_family;
   struct in6_addr___mf skc_v6_daddr;
 } PAI;
@@ -339,6 +340,17 @@ struct {
   __type(key, struct mf_inode);
   __type(value, __u8);
 } mf_jit_inodes SEC(".maps");
+
+/* S3 exemptions (PLAN 23d): an executable and the local port of a TCP
+   socket it may hold on fd 0 to 2. The agent fills it from
+   memforensics.socket_exempt; the default is sshd's accepted connection on
+   22, which sshd's pre-auth child puts on stdio for every login. */
+struct {
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __uint(max_entries, 64);
+  __type(key, struct mf_exempt_key);
+  __type(value, __u8);
+} mf_socket_exempt SEC(".maps");
 
 /* Weak signals of the last 30 s by thread group id; the agent adds S8. */
 struct {
@@ -662,6 +674,24 @@ static __always_inline int fd_tcp(struct task_struct *t, __u32 fd, struct mf_hit
   return 1;
 }
 
+/* 1 when the socket at fd is exempt from S3 for this executable: its
+   program and its local port are both in mf_socket_exempt. Only for a TCP
+   socket that fd_tcp already accepted. */
+static __always_inline int socket_exempt(struct task_struct *t, __u32 fd) {
+  struct file *f = fd_file(t, fd);
+  if (!f) return 0;
+  struct socket *sock = BPF_CORE_READ(f, private_data);
+  struct sock *sk = BPF_CORE_READ(sock, sk);
+  if (!sk) return 0;
+  struct file *ef = BPF_CORE_READ(t, mm, exe_file);
+  if (!ef) return 0;
+  struct mf_exempt_key k = {};
+  k.ino = BPF_CORE_READ(ef, f_inode, i_ino);
+  k.dev = BPF_CORE_READ(ef, f_inode, i_sb, s_dev);
+  k.port = BPF_CORE_READ(sk, __sk_common.skc_num);
+  return bpf_map_lookup_elem(&mf_socket_exempt, &k) != 0;
+}
+
 /* Reserves a record and fills what every hook reports. */
 static __always_inline struct mf_hit *begin(struct task_struct *t, __u32 hook, __u64 now) {
   struct mf_hit *e = bpf_ringbuf_reserve(&mf_events, sizeof(*e), 0);
@@ -724,6 +754,41 @@ static long vma_what(struct task_struct *task, struct vm_area_struct *vma, void 
   return 0;
 }
 
+/* The range mf_vma_at found last on this CPU. */
+struct {
+  __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+  __uint(max_entries, 1);
+  __type(key, __u32);
+  __type(value, struct mf_vctx);
+} mf_vscan SEC(".maps");
+
+#define MF_VMA_GROWS 0x100
+
+/*
+ * D258: the mapping at addr in the current address space, looked up with
+ * bpf_find_vma and tried once more when it is busy. Returns what it is
+ * (MF_W_*, with MF_VMA_GROWS for a main thread stack) and leaves its range
+ * in mf_vscan, or returns the find_vma error. The function is global so the
+ * verifier checks it once, apart from its callers. Inlined into every hook
+ * and every origin, each find_vma call copied the caller's whole verifier
+ * state for the callback: Linux 7.0 needed over 250 MB of kernel memory to
+ * verify the connect hook, and a 1 GB host ran out of memory.
+ */
+__attribute__((noinline)) int mf_vma_at(__u64 addr) {
+  struct mf_vctx v = {};
+  struct task_struct *bt = mf_current_task_btf();
+  long rc = mf_find_vma(bt, addr, vma_what, &v, 0);
+  if (rc == -MF_EBUSY) rc = mf_find_vma(bt, addr, vma_what, &v, 0);
+  if (rc != 0) return rc < 0 ? (int)rc : -MF_ENOENT;
+  __u32 k = 0;
+  struct mf_vctx *s = bpf_map_lookup_elem(&mf_vscan, &k);
+  if (s) {
+    s->start = v.start;
+    s->end = v.end;
+  }
+  return (int)v.what | (v.grows ? MF_VMA_GROWS : 0);
+}
+
 static __always_inline int bad_what(__u32 w) {
   return w == MF_W_ANON || w == MF_W_WX || w == MF_W_MEMFD;
 }
@@ -743,8 +808,8 @@ static __always_inline __u64 frames_hash(struct mf_hit *e) {
  * is no main stack and is a file, a memfd, a special mapping or a range
  * the process made executable, it is S2.
  */
-static __always_inline void pivot(struct task_struct *t, struct task_struct *bt, struct mf_hit *e,
-                                  struct mf_xrange *x, int lookup, const int fv) {
+static __always_inline void pivot(struct task_struct *t, struct mf_hit *e, struct mf_xrange *x, int lookup,
+                                  const int fv) {
   __u64 sp = e->sp;
   if (!sp) return;
   struct mm_struct *mm = BPF_CORE_READ(t, mm);
@@ -755,12 +820,12 @@ static __always_inline void pivot(struct task_struct *t, struct task_struct *bt,
   }
   int bad = 0;
   if (fv && lookup) {
-    struct mf_vctx v = {};
-    long rc = mf_find_vma(bt, sp, vma_what, &v, 0);
-    if (rc == -MF_ENOENT) {
+    int r = mf_vma_at(sp);
+    __u32 w = (__u32)r & 0xff;
+    if (r == -MF_ENOENT) {
       bad = 1;
-    } else if (rc == 0 && v.what != MF_W_NOEXEC && !v.grows) {
-      bad = v.what == MF_W_FILE || v.what == MF_W_MEMFD || v.what == MF_W_SPECIAL || xr_hit(x, sp);
+    } else if (r >= 0 && w != MF_W_NOEXEC && !(r & MF_VMA_GROWS)) {
+      bad = w == MF_W_FILE || w == MF_W_MEMFD || w == MF_W_SPECIAL || xr_hit(x, sp);
     }
   } else {
     bad = xr_hit(x, sp);
@@ -827,9 +892,7 @@ static __always_inline void origins(void *ctx, struct task_struct *t, struct mf_
   int xip = xr_hit(x, e->ip);
   int xret = xr_hit(x, e->ret);
   if (xip || xret) e->flags |= MF_F_XRANGE;
-  struct task_struct *bt = 0;
-  if (fv) bt = mf_current_task_btf();
-  if (fv && !jit) pivot(t, bt, e, x, lookup, fv);
+  if (fv && !jit) pivot(t, e, x, lookup, fv);
   if (!fv || !lookup) {
     e->flags |= fv ? MF_F_BUSY : MF_F_UNCHECKED;
     if (xip || xret) e->signals |= MF_S2;
@@ -855,18 +918,19 @@ static __always_inline void origins(void *ctx, struct task_struct *t, struct mf_
     }
   }
   int main = 0, frame = 0, busy = 0;
+  __u32 k = 0;
+  struct mf_vctx *s = bpf_map_lookup_elem(&mf_vscan, &k);
+  if (!s) return;
 #pragma unroll
   for (int i = 0; i < MF_ORIGINS; i++) {
     struct mf_origin *o = &e->origins[i];
     if (o->addr == 0 || (jit && i > 0)) continue;
-    struct mf_vctx v = {};
-    long rc = mf_find_vma(bt, o->addr, vma_what, &v, 0);
-    if (rc == -MF_EBUSY) rc = mf_find_vma(bt, o->addr, vma_what, &v, 0);
-    if (rc == 0) {
-      o->start = v.start;
-      o->end = v.end;
-      o->what = v.what;
-    } else if (rc == -MF_EBUSY) {
+    int r = mf_vma_at(o->addr);
+    if (r >= 0) {
+      o->start = s->start;
+      o->end = s->end;
+      o->what = (__u32)r & 0xff;
+    } else if (r == -MF_EBUSY) {
       if ((i == 0 && xip) || (i == 1 && xret))
         o->what = MF_W_ANON;
       else if (!complete)
@@ -1109,11 +1173,11 @@ static __always_inline int on_connect(void *ctx, struct socket *sock, struct soc
     if (op && *op != 1 && e->start_time && mf_ktime_boot() - e->start_time < MF_S6_NS) e->signals |= MF_S6;
   }
   int keep = out && prior;
-  if (fv && (out || web || prior)) {
-    origins(ctx, t, e, fv, 1, jit);
-  } else if (web || prior) {
-    origins(ctx, t, e, fv, 0, jit);
-    keep = 1;
+  /* One inlined copy of origins, with lookup decided at run time (D258). */
+  int lookup = fv && (out || web || prior);
+  if (lookup || web || prior) {
+    origins(ctx, t, e, fv, lookup, jit);
+    if (!lookup) keep = 1;
   }
   return finish(c, t, e, out, 0, keep, can_deny);
 }
@@ -1162,6 +1226,13 @@ static __always_inline int on_exec(void *ctx, struct linux_binprm *bprm, const i
 #pragma unroll
     for (__u32 fd = 0; fd < 3; fd++) {
       if (fd_tcp(t, fd, e)) {
+        if (socket_exempt(t, fd)) {
+          /* An exempt socket is not reported: drop the peer fd_tcp filled in. */
+          e->family = 0;
+          e->rport = 0;
+          __builtin_memset(e->raddr, 0, sizeof(e->raddr));
+          continue;
+        }
         e->signals |= MF_S3;
         e->fd = fd;
         break;
@@ -1190,6 +1261,16 @@ static __always_inline int creds_call(__s32 nr) {
 #else
   return nr == 143 || nr == 144 || nr == 145 || nr == 146 || nr == 147 || nr == 149 || nr == 151 || nr == 152 ||
          nr == 159 || nr == 91 || nr == 221 || nr == 281;
+#endif
+}
+
+/* The exec syscalls. commit_creds of an exec runs after the new image has
+   replaced the old one (see on_creds). */
+static __always_inline int exec_call(__s32 nr) {
+#if defined(__TARGET_ARCH_x86)
+  return nr == 59 || nr == 322;
+#else
+  return nr == 221 || nr == 281;
 #endif
 }
 
@@ -1222,6 +1303,15 @@ static __always_inline int on_creds(void *ctx, struct cred *new, const int fv) {
   e->a1 = ne;
   e->a2 = nc;
   origins(ctx, t, e, fv, 1, jit);
+  /* PLAN 23e: the exec hook judges the execve itself before the new image
+     replaces the old one. Here the mm already belongs to the new program
+     while the registers are still the old image's, so the S2 origin and
+     pivot checks read the wrong address space and report every setuid or
+     capability run. The exec hook has already judged this execve. */
+  if (exec_call(e->nr)) {
+    e->signals &= ~MF_S2;
+    e->flags &= ~(MF_F_PIVOT | MF_F_S2_FRAME);
+  }
   if (e->nr < 0 || !creds_call(e->nr)) e->signals |= MF_S9;
   /* A setuid program run the usual way: nothing to report. */
   return finish(c, t, e, 0, 0, 0, 0);
@@ -1363,7 +1453,7 @@ static __always_inline int on_dup(__s64 fd, __s32 nr) {
   struct mf_hit *e = begin(t, MF_HOOK_DUP, now);
   if (!e) return 0;
   e->fd = (__u32)fd;
-  if (socket_server(e->comm, e->pcomm, e->ppid) || !fd_tcp(t, (__u32)fd, e)) {
+  if (socket_server(e->comm, e->pcomm, e->ppid) || !fd_tcp(t, (__u32)fd, e) || socket_exempt(t, (__u32)fd)) {
     bpf_ringbuf_discard(e, 0);
     return 0;
   }

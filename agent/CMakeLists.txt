@@ -7,7 +7,7 @@
 ]]
 
 cmake_minimum_required(VERSION 3.22)
-project(eclipse_agent VERSION 0.1.3 LANGUAGES CXX)
+project(eclipse_agent VERSION 0.1.4 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -128,6 +128,11 @@ add_library(eclipse_agent_core STATIC
   src/transport/wss.cpp
   src/transport/upload.cpp
   src/transport/session.cpp
+  src/privsep/channel.cpp
+  src/privsep/envelope.cpp
+  src/privsep/sandbox.cpp
+  src/privsep/netproc.cpp
+  src/privsep/selftest.cpp
   src/transport/spool.cpp
   src/enroll/enroll.cpp
   src/core/process.cpp
@@ -169,6 +174,7 @@ add_library(eclipse_agent_core STATIC
   src/memf/bundle.cpp
   src/memf/engine.cpp
   src/memf/collect.cpp
+  src/memf/deadman.cpp
   src/memf/enforce.cpp
   src/memf/scanner.cpp
   src/memf/control.cpp
@@ -330,7 +336,8 @@ if(ECLIPSE_BUILD_TESTS)
     tests/test_actions.cpp
     tests/test_distro.cpp
     tests/test_load.cpp
-    tests/test_upload.cpp)
+    tests/test_upload.cpp
+    tests/test_privsep.cpp)
   target_link_libraries(eclipse-agent-tests PRIVATE eclipse_agent_core)
   target_link_options(eclipse-agent-tests PRIVATE ${ECLIPSE_LINK_HARDEN})
   add_test(NAME unit COMMAND eclipse-agent-tests)
@@ -345,7 +352,7 @@ endif()
 set(ECLIPSE_FUZZ_TARGETS
   fuzz_frame fuzz_elf fuzz_config fuzz_http fuzz_crash fuzz_logs fuzz_procfs
   fuzz_web_status fuzz_smart fuzz_binlog fuzz_pgoutput fuzz_sql fuzz_payload fuzz_scripts
-  fuzz_dns fuzz_ws fuzz_memforensics)
+  fuzz_dns fuzz_ws fuzz_memforensics fuzz_privsep)
 
 if(ECLIPSE_BUILD_FUZZ OR ECLIPSE_FUZZ_STANDALONE)
   if(ECLIPSE_BUILD_FUZZ AND NOT ECLIPSE_FUZZ_STANDALONE AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
@@ -368,4 +375,5 @@ endif()
 
 install(TARGETS eclipse-agent RUNTIME DESTINATION sbin)
 install(FILES packaging/eclipse-agent.service DESTINATION lib/systemd/system)
+install(FILES packaging/eclipse-agent-deadman.service packaging/eclipse-agent-deadman.timer DESTINATION lib/systemd/system)
 install(FILES packaging/mysql-setup.sql packaging/postgres-setup.sql DESTINATION share/eclipse-agent)

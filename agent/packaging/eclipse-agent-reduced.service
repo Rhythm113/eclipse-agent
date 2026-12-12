@@ -5,7 +5,7 @@ About=Reduced systemd unit for eclipse-agent (Phase 22b, D97), for systemd versi
 Variant=reduced
 Install=The packages ship this file as /usr/share/eclipse-agent/eclipse-agent-reduced.service. Their install hook copies it to /etc/systemd/system/eclipse-agent.service when `systemctl --version` is below the cut-off in hooks.sh, which overrides the hardened unit in /usr/lib/systemd/system. Removal deletes the copy only while it still says Variant=reduced, so a unit an admin wrote there is left alone.
 Why=Old systemd skips a key it does not know, which is harmless, except for SystemCallFilter: it ignores the unknown @system-service group and keeps the rest of the allowlist, so the agent could only call bpf and perf_event_open and would be killed at start. This unit has no syscall filter. ProtectSystem=strict, ReadWritePaths, StateDirectory, MemoryMax, CPUWeight and IOWeight are replaced by the older ProtectSystem=full, MemoryLimit, CPUShares and BlockIOWeight; the package creates /var/lib/eclipse-agent itself.
-Lacks=Compared with the hardened unit: no syscall filter, /var and the rest outside /usr, /boot and /etc stay writable, and the newer keys (ProtectClock, ProtectHostname, ProtectKernelLogs, ProtectProc, RestrictSUIDSGID, RestrictNamespaces, LockPersonality, KeyringMode) are left out. HARDENING.md lists the same. The capability bounding set, NoNewPrivileges and the memory limit stay.
+Lacks=Compared with the hardened unit: no syscall filter, /var and the rest outside /usr, /boot and /etc stay writable, and the newer keys (ProtectClock, ProtectHostname, ProtectKernelLogs, ProtectProc, RestrictSUIDSGID, RestrictNamespaces, LockPersonality, KeyringMode) are left out. HARDENING.md lists the same. The capability bounding set and the memory limit stay. NoNewPrivileges is gone here too (PLAN 14.23 D287): with MemoryDenyWriteExecute it takes CAP_SETUID from the agent; each child that changes user sets no-new-privs itself. No ExecStartPre=+ either (systemd before 231 has no + prefix): the package hook creates eclipse-net, the user the network side runs as (PLAN 14.23 D276); CAP_CHOWN is in the bounding set so the agent can give it its folder.
 
 [Unit]
 Description=Eclipse security agent
@@ -20,7 +20,6 @@ Restart=always
 RestartSec=5
 User=root
 UMask=0077
-NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=full
 ProtectHome=read-only
@@ -31,7 +30,7 @@ RestrictRealtime=yes
 SystemCallArchitectures=native
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 MemoryDenyWriteExecute=yes
-CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_SYS_PTRACE CAP_SYSLOG CAP_AUDIT_CONTROL CAP_AUDIT_READ CAP_SYS_RAWIO CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_KILL CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_SYS_PTRACE CAP_SYSLOG CAP_AUDIT_CONTROL CAP_AUDIT_READ CAP_SYS_RAWIO CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_KILL CAP_NET_ADMIN CAP_CHOWN
 MemoryLimit=768M
 TasksMax=256
 CPUShares=512

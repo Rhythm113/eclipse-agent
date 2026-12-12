@@ -1,0 +1,47 @@
+[X-Eclipse]
+Project=Eclipse - Security Operations Center
+Author=Rhythm113
+About=Dead-man switch for memory-forensics freezes (PLAN 14.19 D248, docs/MEMFORENSICS.md 4.2). A oneshot run of `eclipse-agent deadman`, started every 10 s by eclipse-agent-deadman.timer. Unit files only allow line comments, so this ignored X- section carries the header instead.
+Sandbox=Runs as root only because it must send SIGCONT to processes of any user. It writes nothing but its state directory (the ledger, the heartbeat it reads, deadman.log). It has no network: RestrictAddressFamilies=AF_UNIX. It is not a copy of the agent's sandbox; it is smaller.
+Capabilities=CAP_KILL sends the resume signal. CAP_DAC_READ_SEARCH and CAP_DAC_OVERRIDE read the state directory and the process table entries it needs. Nothing else is kept, and the bounding set is applied to this unit only.
+Reboot=After a reboot the agent is not running and the heartbeat is stale, so the first run releases each entry whose until has passed (D248).
+Hosts=Hosts without systemd (OpenRC and the other init systems) get no switch; the install hook enables the timer only where systemd is present. Those hosts keep the in-agent watchdog, the kernel lease and the start-up recovery only (MEMFORENSICS.md 4.2).
+
+[Unit]
+Description=Eclipse memory-forensics dead-man switch
+Documentation=file:/usr/share/doc/eclipse-agent
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/eclipse-agent deadman --config /etc/eclipse-agent/agent.conf
+User=root
+UMask=0077
+StateDirectory=eclipse-agent
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/eclipse-agent
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=default
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+MemoryDenyWriteExecute=yes
+KeyringMode=private
+CapabilityBoundingSet=CAP_KILL CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE
+AmbientCapabilities=
+LimitCORE=0
+TimeoutStartSec=20

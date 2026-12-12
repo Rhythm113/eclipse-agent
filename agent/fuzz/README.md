@@ -33,6 +33,7 @@ exception it should have caught, or when an internal invariant check
 | fuzz_payload      | enrollment response, server intervals, master hash and proof, endpoints, fingerprints, TERM |
 | fuzz_scripts      | custom script sidecar, script output lines and limits, script file names |
 | fuzz_ws           | WebSocket frame reader, upgrade answer, wss:// URL, secure channel records and M2, link key text |
+| fuzz_privsep      | what the root broker reads from the net process: broker channel frames and JSON, signed command envelopes and their base64, net's batch header (PLAN 14.23) |
 
 Most targets read a selector byte first and pick a parser with it; the
 comment at the top of each source file says how the input is split.

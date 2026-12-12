@@ -19,13 +19,18 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <openssl/evp.h>
+
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <optional>
 #include <map>
 #include <set>
+#include <string_view>
+#include <vector>
 
 #include "actions/actions.hpp"
 #include "collectors/php.hpp"
@@ -89,7 +94,7 @@ void who(json& fields, const json& args) {
 
 bool Runner::handles(std::string_view name) {
   return name == "host.list" || name == "ssh.kill" || name == "tcp.kill" || name == "net.block" ||
-         name == "net.unblock" || name == "php.kill" || name == "pkg.update";
+         name == "net.unblock" || name == "php.kill" || name == "webshell.delete" || name == "pkg.update";
 }
 
 Runner::Runner(Options o, collectors::Sink& sink)
@@ -210,6 +215,7 @@ json Runner::run(const std::string& name, const json& args, std::string& err) {
   if (name == "ssh.kill") return ssh_kill(args, err);
   if (name == "tcp.kill") return tcp_kill(args, err);
   if (name == "php.kill") return php_kill(args, err);
+  if (name == "webshell.delete") return webshell_delete(args, err);
   if (name == "net.block") {
     json data = blocks_.add(args, own_peers(), now, err);
     if (!err.empty()) return {};
@@ -443,6 +449,174 @@ json Runner::tcp_kill(const json& args, std::string& err) {
         "TCP connection " + local + ":" + std::to_string(lport) + " - " + remote + ":" + std::to_string(rport) +
             " ended");
   return data;
+}
+
+namespace {
+
+/* sha256_fd hashes an open file as 64 lowercase hex digits; false if it cannot be read. */
+bool sha256_fd(int fd, std::string& hex) {
+  constexpr std::uint64_t kMaxBytes = 64ull << 20;
+  EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+  if (!ctx) return false;
+  bool ok = EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) == 1;
+  std::vector<unsigned char> buf(1u << 16);
+  std::uint64_t total = 0;
+  while (ok) {
+    const ssize_t n = ::read(fd, buf.data(), buf.size());
+    if (n < 0 && errno == EINTR) continue;
+    if (n == 0) break;
+    if (n < 0) {
+      ok = false;
+      break;
+    }
+    total += static_cast<std::uint64_t>(n);
+    if (total > kMaxBytes) {
+      ok = false;
+      break;
+    }
+    ok = EVP_DigestUpdate(ctx, buf.data(), static_cast<std::size_t>(n)) == 1;
+  }
+  unsigned char md[EVP_MAX_MD_SIZE];
+  unsigned int len = 0;
+  ok = ok && EVP_DigestFinal_ex(ctx, md, &len) == 1;
+  EVP_MD_CTX_free(ctx);
+  if (!ok) return false;
+  static const char* kHex = "0123456789abcdef";
+  hex.clear();
+  for (unsigned int i = 0; i < len; ++i) {
+    hex.push_back(kHex[md[i] >> 4]);
+    hex.push_back(kHex[md[i] & 15]);
+  }
+  return true;
+}
+
+/* sha256_ok: exactly 64 lowercase hex digits. */
+bool sha256_ok(std::string_view s) {
+  return s.size() == 64 && std::all_of(s.begin(), s.end(), [](char c) {
+           return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+         });
+}
+
+/* script_ext: the extensions a web server runs as code (the same list the server checks). */
+bool script_ext(std::string_view name) {
+  const auto dot = name.rfind('.');
+  if (dot == std::string_view::npos || dot == 0) return false;
+  std::string ext;
+  for (char c : name.substr(dot + 1)) ext.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  static const std::set<std::string> kExt = {"php",  "phtml", "php3", "php4", "php5", "php7",
+                                             "php8", "phar",  "jsp",  "jspx", "asp",  "aspx"};
+  return kExt.count(ext) > 0;
+}
+
+}  // namespace
+
+/*
+ * webshell.delete removes one script under the web root, and only when its
+ * SHA-256 is the one the alert reported (D242). A file that changed since the
+ * alert stays where it is.
+ */
+json Runner::webshell_delete(const json& args, std::string& err) {
+  if (o_.mode != "php-apache" && o_.mode != "php-nginx" && o_.mode != "java-tomcat") {
+    err = "web shells are removed only on the web modes (php-apache, php-nginx, java-tomcat)";
+    return {};
+  }
+  const std::string path = str(args, "path"), want = str(args, "sha256");
+  if (path.size() < 2 || path.size() > 4096 || path.front() != '/' || path.back() == '/' || !sha256_ok(want)) {
+    err = "path and sha256 are required";
+    return {};
+  }
+  /* The same root the web status scan watches: java-tomcat scans the webapps folder by default. */
+  std::string root = o_.web.webroot;
+  if (o_.mode == "java-tomcat" && root == "/var/www") root = o_.web.catalina_base + "/webapps";
+  while (root.size() > 1 && root.back() == '/') root.pop_back();
+  if (path.size() <= root.size() + 1 || path.compare(0, root.size() + 1, root + "/") != 0) {
+    err = "this file is not under the web root; nothing was removed";
+    return {};
+  }
+  std::vector<std::string> parts;
+  const std::string_view rest = std::string_view(path).substr(root.size() + 1);
+  for (std::size_t pos = 0; pos <= rest.size();) {
+    std::size_t slash = rest.find('/', pos);
+    if (slash == std::string_view::npos) slash = rest.size();
+    const std::string_view p = rest.substr(pos, slash - pos);
+    if (p.empty() || p == "." || p == "..") {
+      err = "the path has a part that is not allowed; nothing was removed";
+      return {};
+    }
+    parts.emplace_back(p);
+    pos = slash + 1;
+  }
+  if (!script_ext(parts.back())) {
+    err = "only script files (php, phtml, phar, jsp, asp) are removed; nothing was removed";
+    return {};
+  }
+
+  /* Walk the folders without following links, then work on the file by name in its folder. */
+  const std::string dir = o_.host_root + root;
+  int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dfd < 0) {
+    err = "cannot open " + root + ": " + std::strerror(errno);
+    return {};
+  }
+  for (std::size_t i = 0; i + 1 < parts.size(); ++i) {
+    const int nfd = ::openat(dfd, parts[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    const int saved = errno;
+    ::close(dfd);
+    if (nfd < 0) {
+      err = std::string("cannot open a folder on the way to the file (") + std::strerror(saved) +
+            "); nothing was removed";
+      return {};
+    }
+    dfd = nfd;
+  }
+  const std::string& base = parts.back();
+  struct stat st {};
+  if (::fstatat(dfd, base.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(st.st_mode)) {
+    ::close(dfd);
+    err = "the file is missing or not a regular file; nothing was removed";
+    return {};
+  }
+  const int ffd = ::openat(dfd, base.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (ffd < 0) {
+    ::close(dfd);
+    err = "cannot read the file; nothing was removed";
+    return {};
+  }
+  struct stat fst {};
+  const bool same = ::fstat(ffd, &fst) == 0 && fst.st_dev == st.st_dev && fst.st_ino == st.st_ino;
+  std::string got;
+  const bool hashed = same && sha256_fd(ffd, got);
+  ::close(ffd);
+  if (!hashed) {
+    ::close(dfd);
+    err = "the file cannot be read and hashed; nothing was removed";
+    return {};
+  }
+  if (got != want) {
+    ::close(dfd);
+    err = "the file has changed since the alert (its SHA-256 differs); nothing was removed";
+    return {};
+  }
+  struct stat now {};
+  if (::fstatat(dfd, base.c_str(), &now, AT_SYMLINK_NOFOLLOW) != 0 || now.st_dev != st.st_dev ||
+      now.st_ino != st.st_ino) {
+    ::close(dfd);
+    err = "the file was replaced while it was checked; nothing was removed";
+    return {};
+  }
+  const int rc = ::unlinkat(dfd, base.c_str(), 0);
+  const int saved = errno;
+  ::close(dfd);
+  if (rc != 0) {
+    err = saved == EROFS ? "the folder is read-only for the agent; add it to ReadWritePaths in a drop-in for "
+                           "eclipse-agent.service (ACTIONS.md)"
+                         : std::string("cannot remove the file: ") + std::strerror(saved);
+    return {};
+  }
+  json f = {{"path", path}, {"sha256", want}};
+  who(f, args);
+  event("action.webshell.delete", 5, f, "web shell " + path + " removed (sha256 " + want + ")");
+  return {{"deleted", true}, {"path", path}, {"sha256", want}};
 }
 
 json Runner::php_kill(const json& args, std::string& err) {

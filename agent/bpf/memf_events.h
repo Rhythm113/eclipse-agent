@@ -261,6 +261,15 @@ struct mf_inode {
   __u32 pad;
 };
 
+/* mf_socket_exempt key (PLAN 23d, sshd): an executable and the local TCP
+   port of a socket it may hold on fd 0 to 2. No padding: the agent writes
+   the same bytes. */
+struct mf_exempt_key {
+  __u64 ino;
+  __u32 dev; /* kernel encoding, as mf_inode */
+  __u32 port; /* the socket's local port, host order */
+};
+
 /* suspicious_pids value. */
 struct mf_susp {
   __u64 ts;   /* last signal, CLOCK_MONOTONIC ns */

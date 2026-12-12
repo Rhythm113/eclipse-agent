@@ -44,9 +44,9 @@ All integers are big endian.
 | Code | Name           | Direction | Channel | Payload |
 |------|----------------|-----------|---------|---------|
 | 0x01 | ENROLL_REQ     | A -> S    | 0       | `{token, csr_pem, hostname}` |
-| 0x02 | ENROLL_RESP    | S -> A    | 0       | `{ok, agent_id, status, cert_pem, ca_pem, link_key, error}` |
+| 0x02 | ENROLL_RESP    | S -> A    | 0       | `{ok, agent_id, status, cert_pem, ca_pem, link_key, command_key, command_key_sig, error}` |
 | 0x10 | HELLO          | A -> S    | 0       | `{protocol, agent_version, hostname, boot_id, emergency_ssh, link_key}` |
-| 0x11 | HELLO_ACK      | S -> A    | 0       | `{status, server_version, heartbeat_sec, metrics_sec, inventory_sec, link_key}` |
+| 0x11 | HELLO_ACK      | S -> A    | 0       | `{status, server_version, heartbeat_sec, metrics_sec, inventory_sec, link_key, command_key, command_key_sig}` |
 | 0x12 | HEARTBEAT      | A -> S    | 0       | `{ts}` |
 | 0x13 | HEARTBEAT_ACK  | S -> A    | 0       | `{ts, load}`, `load` 1 to 3 only when the server is busy (4.6) |
 | 0x14 | FORGET         | A -> S    | 0       | `{reason}`, in place of `HELLO` (section 4.2) |
@@ -57,7 +57,7 @@ All integers are big endian.
 | 0x23 | BUNDLE         | A -> S    | 1       | binary: u16 BE header length, JSON header `{id, ext, size, offset}`, file bytes (4.6) |
 | 0x24 | BUNDLE_ACK     | S -> A    | 1       | `{id, ext, next_offset, have, done, error}` |
 | 0x2F | ACK            | S -> A    | 1       | `{seq, load}` |
-| 0x30 | COMMAND        | S -> A    | 0       | `{id, name, args}` see 4.8 |
+| 0x30 | COMMAND        | S -> A    | 0       | `{id, name, args, env, sig}` see 4.8 |
 | 0x31 | COMMAND_RESULT | A -> S    | 0       | `{id, ok, error, data}` |
 | 0x40 | CHAN_OPEN      | S -> A    | 0       | `{channel, kind:"ssh"}`; the agent answers on 0 with `{channel, ok, error}` |
 | 0x41 | CHAN_DATA      | both      | N       | raw bytes of channel N (not JSON), at most 64 KiB |
@@ -332,6 +332,36 @@ command"`. The server queues commands for offline agents and sends them after `H
 an agent must treat a repeated command as idempotent. Host actions (Phase 21, below) are the
 exception: they are sent only to a connected agent, never queued, and expire 2 minutes after
 they were created (D93), so an action that arrives late cannot end the wrong session.
+
+#### Signed commands (PLAN 14.23 D265, D282, D283)
+
+On the agent the link runs in a process of its own, user `eclipse-net`, with no capability; the
+root part of the agent acts on a command only when the server signed it, so a taken-over network
+process cannot act on the host. Every `COMMAND` carries two more fields:
+
+- `env`: base64 (standard, with padding) of the bytes
+  `"eclipse/cmd/v1" 0x00 agent_id 0x00 id 0x00 name 0x00 args 0x00 issued_at 0x00 expires_at`,
+  where `args` are the exact JSON bytes the server sends in `args` and the times are Unix
+  seconds in decimal.
+- `sig`: base64 of the Ed25519 signature of those bytes by the server's command key.
+
+The agent takes `id`, `name` and `args` from `env`, never from the outer fields, so no canonical
+JSON form is needed. It refuses, with `ok:false` and an `agent.command.rejected` event (severity 8,
+6 when it has no key yet), a command that is unsigned, carries a wrong signature, names another
+agent, has an outer `name` or `id` other than the signed one, lives longer than 300 s
+(`expires_at - issued_at`), expired more than 120 s ago or was issued more than 120 s in the
+future. The server signs when it sends, with a lifetime of 120 s, so a setter queued for an
+offline agent gets a fresh envelope. An `id` the agent already ran is answered with the stored
+result and not run again; the agent keeps ids for 15 minutes. Only `host.list` needs no
+signature. Without a command key every other command is refused with "this server does not
+sign commands; update the server".
+
+The command key is an Ed25519 key of its own (`data_dir/command.key` on the server).
+`ENROLL_RESP` and `HELLO_ACK` carry it as `command_key` (`ed25519:` + base64 without padding)
+with `command_key_sig`, base64 of the link key's signature over `"eclipse/cmdkey/v1" 0x00` and
+the 32 key bytes. The agent takes the key from enrollment, or from `HELLO_ACK` when the signature
+checks against the server link key the agent pinned while it ran as root; a new key with a good
+signature replaces the old one.
 
 The commands are `master.set`, `edr.set` (Phase 14), `dns.set` (Phase 16) and, from Phase 20,
 `cmd.set`, `syslog.set`, `db.set` and `db.discover`, described in that order below, followed by

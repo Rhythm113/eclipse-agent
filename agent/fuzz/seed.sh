@@ -167,6 +167,13 @@ NOTE
 regress() { printf '%s' "$3" | base64 -d | seed "$1" "$2"; }
 regress fuzz_config regress-number-overflow \
   'ODg4MDAwMDBFMDAwMDAwMDAwMDE1MTYxNzMyOTkzMDI4NjkzMTA0LyoKICogRWNuaXBzZSAtIIaGhoaGhoaGhoaGhiAq'
+ps() { { sel "$1"; printf "$2"; } | seed fuzz_privsep "$3"; }
+ps 0 '\x00\x00\x00\x2a\x00\x00\x30{"id":"cmd-1","name":"edr.set","args":{}}' command-unsigned
+ps 0 '\x00\x00\x00\x13\x00\x00\x90{"phase":"active"}\x00\x00\x00\x0c\x00\x01\x24{"id":"a"}' link-and-ack
+ps 1 'eclipse/cmd/v1\x000123456789abcdef0123456789abcdef\x00cmd-1\x00edr.set\x00{"learning":true}\x001800000000\x001800000060' envelope
+ps 2 'ZWNsaXBzZS9jbWQvdjEA' base64
+ps 3 'e 7 2\n[{},{}]' batch-events
+ps 3 'm -1 1\n[{"ts":1,"name":"cpu","value":2}]' batch-metrics
 regress fuzz_web_status regress-start-time-overflow \
   'AXsicG9vbCI6Ind3dyIsInByb2Nlc3MgbWFuYWdlciI6ImR5bmFtaWMiLCJzdGFydCB0aW1lIjoxNjk5OTkxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExNzExMiwibGlzdGVuIHF1ZXVlZGxlIHByb3VlIjowLCJjZXNzZXMiOjEsImFjdGl2ZSBwcm9jZXNzZXMiOjEsInRvdGFsIHByb2Nlc3NlcyI6MiwibWF4IGNoaWxkcmVvdyByZXF1ZXN0cyI6MH0='
 regress fuzz_binlog regress-bit-shift \

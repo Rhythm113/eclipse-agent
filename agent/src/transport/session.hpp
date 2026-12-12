@@ -2,12 +2,17 @@
  * Eclipse - Security Operations Center
  * Author: Rhythm113
  *
- * Agent session runtime (docs/PROTOCOL.md sections 4.2 to 4.8): connect
- * with the enrolled identity, Hello, heartbeats, inventory, and a bounded
- * outbox of telemetry batches that survives reconnects until acked.
+ * The agent session, run by the root broker (PLAN 14.23 D260, D279).
  *
- * Single threaded. Collection keeps running while disconnected so a short
- * outage loses no samples; the outbox drops the oldest batch when full.
+ * Since stage 1 of the privilege separation the link to the server lives
+ * in the net process (privsep/netproc.hpp), which runs as eclipse-net with
+ * no capability. The session starts it, restarts it when it dies, hands it
+ * telemetry batches, inventory, command results, bundle chunks and SSH
+ * channel bytes over the broker channel, and takes back the server frames
+ * it owns. A command runs only when the server signed it (D265, D282).
+ *
+ * Single threaded. Collection keeps running while net or the link is down,
+ * within the Sink's limits.
  *
  * Emergency SSH (Phase 6): each CHAN_OPEN of kind "ssh" gets a socketpair
  * whose far end is served by an ssh::ShellServer thread; this loop copies
@@ -17,10 +22,10 @@
 #pragma once
 
 #include <poll.h>
+#include <sys/types.h>
 
 #include <atomic>
 #include <cstdint>
-#include <deque>
 #include <map>
 #include <memory>
 #include <string>
@@ -39,11 +44,12 @@
 #include "edr/edr.hpp"
 #include "memf/control.hpp"
 #include "enroll/enroll.hpp"
+#include "privsep/channel.hpp"
+#include "privsep/envelope.hpp"
+#include "privsep/sandbox.hpp"
 #include "ssh/master.hpp"
 #include "ssh/shell.hpp"
 #include "transport/frame.hpp"
-#include "transport/link.hpp"
-#include "transport/spool.hpp"
 #include "transport/upload.hpp"
 
 namespace eclipse {
@@ -63,11 +69,6 @@ Intervals clamp_intervals(int heartbeat_sec, int metrics_sec, int inventory_sec)
 
 class Session {
  public:
-  static constexpr std::size_t kMaxOutbox = 1000;
-  static constexpr std::size_t kMaxInFlight = 32;
-  /* A batch sent and not acked for this long ends the connection (D159). */
-  static constexpr std::int64_t kAckTimeoutMs = 30000;
-
   Session(Config cfg, enroll::Identity id);
   ~Session();
 
@@ -75,39 +76,33 @@ class Session {
   int run(const std::atomic<bool>& stop);
 
  private:
-  enum class Phase { Disconnected, AwaitAck, Pending, Active };
-
-  struct Batch {
-    std::uint64_t seq = 0;
-    std::string frame;
-    bool sent = false;
-    /* D159: the highest event severity, -1 for metrics; frames of 6 and
-       above go first and are dropped last. */
-    int top = -1;
-    std::int64_t sent_at = 0;
-    std::uint64_t count = 0; /* events or samples */
-    std::string events;      /* the events array, kept for the spool (top >= 6) */
-    std::string spool_name;  /* loaded from the spool: its file, removed on the ack */
-  };
-
-  bool connect_once(std::int64_t now);
-  void disconnect(const std::string& why, std::int64_t retry_in_ms);
-  void handle_frame(const proto::Frame& f, std::int64_t now);
   void send(std::uint16_t channel, proto::Type type, const std::string& payload);
+  void send_private(privsep::Msg m, const std::string& payload);
   void send_inventory();
   void enqueue_metrics(const std::vector<collectors::Sample>& samples);
   void enqueue_events(const std::vector<collectors::Event>& events);
-  void push_batch(Batch b);
-  /* D159: the disk spool of batches of severity 6 and above. */
-  bool spool_batch(const Batch& b);
-  void load_spool();
-  void spool_unacked();
-  /* Outbox batches loaded from the spool go back to it untaken. */
-  void release_spooled();
   void start_collectors();
   void drain_collectors(std::int64_t now);
-  void pump_outbox(std::int64_t now);
-  bool take_token(std::int64_t now);
+
+  /* The net process. */
+  bool link_active() const { return net_ != nullptr && net_phase_ == "active"; }
+  std::size_t link_backlog() const;
+  void prepare_net_dir();
+  void start_net(std::int64_t now);
+  void check_net(std::int64_t now);
+  void net_gone(const std::string& why, std::int64_t now);
+  void stop_net();
+  void handle_net_frame(const proto::Frame& f, std::int64_t now);
+  void on_link(const nlohmann::json& j);
+  void on_server(const nlohmann::json& j, std::int64_t now);
+  void link_lost();
+  void send_hello_info();
+  void write_status();
+  nlohmann::json privsep_info() const;
+
+  /* Signed commands. */
+  void reject_command(const std::string& id, const std::string& name, privsep::Verdict v);
+  void note_action_results(const std::string& result_json);
 
   /* Emergency SSH. */
   struct Chan {
@@ -117,16 +112,13 @@ class Session {
     std::unique_ptr<ssh::ShellServer> srv;
   };
   void start_emergency_ssh();
-  /* After a failed attempt with transport "auto": the other transport. */
-  void switch_transport();
-  void take_server_key(const std::string& payload);
   nlohmann::json emergency_info() const;
   void open_channel(const nlohmann::json& req);
   void close_channel(std::uint16_t id, const std::string& reason, bool notify);
   void close_all_channels(const std::string& reason);
   void channel_input(std::uint16_t id, const std::string& data);
   bool flush_channel(Chan& ch);
-  void service_channels(const std::vector<pollfd>& pfds, const std::vector<std::uint16_t>& ids);
+  void service_channels(const std::vector<pollfd>& pfds, std::size_t first, const std::vector<std::uint16_t>& ids);
   void reap_dying();
   void handle_command(const nlohmann::json& cmd);
   nlohmann::json master_set(const nlohmann::json& args, std::string& error);
@@ -150,39 +142,42 @@ class Session {
   std::shared_ptr<memf::Control> memf_control_;
   /* Phase 21: host actions, on their own thread. */
   std::unique_ptr<actions::Runner> actions_;
-  /* PLAN 14.13: the load guard and the outbox spool. */
+  /* PLAN 14.13: the load guard. */
   std::unique_ptr<load::Guard> guard_;
-  std::unique_ptr<Spool> spool_;
-  /* PLAN 14.7: forensic bundle upload (D213). */
+  /* PLAN 14.7: forensic bundle upload (D213); stays with the broker so net
+     never reads process memory at rest (D279). */
   std::unique_ptr<transport::BundleUploader> uploader_;
   void pump_bundles(std::int64_t now);
   bool inventory_dirty_ = false;
   std::int64_t last_inventory_ = 0;
   std::string pkg_digest_sent_; /* package list digest sent on this connection */
   std::int64_t next_drain_ = 0;
-  /* Port 8443 (TlsConn) or the WebSocket (WssConn), see transport_. */
-  std::unique_ptr<Link> conn_;
-  proto::FrameReader reader_;
-  Phase phase_ = Phase::Disconnected;
   Intervals iv_;
-
-  std::deque<Batch> outbox_;
-  std::uint64_t next_seq_ = 1;
-  std::size_t dropped_ = 0;
-
-  int attempt_ = 0;
-  /* The transport of the next attempt. With "auto" it stays on the one
-     that last worked and moves to the other after a failed attempt. */
-  enroll::Transport transport_ = enroll::Transport::Tls;
-  std::int64_t next_connect_ = 0;
   std::int64_t next_sample_ = 0;
-  std::int64_t next_heartbeat_ = 0;
   std::int64_t next_inventory_ = 0;
-  std::int64_t last_rx_ = 0;
-  std::int64_t hello_deadline_ = 0;
 
-  double tokens_ = 0;
-  std::int64_t tokens_at_ = 0;
+  /* The net process and what it last reported (D280). */
+  std::unique_ptr<privsep::Channel> net_;
+  pid_t net_pid_ = -1;
+  std::string net_dir_;
+  std::string ws_ca_copy_;
+  privsep::Account net_account_;
+  bool net_change_user_ = true;
+  std::string net_phase_ = "down";
+  std::string net_transport_;
+  std::uint64_t net_gen_ = 0;
+  std::size_t net_queued_ = 0;
+  std::int64_t net_started_ = 0;
+  std::int64_t net_next_start_ = 0;
+  int net_failures_ = 0;
+  std::uint64_t net_restarts_ = 0;
+  std::string net_error_;
+  std::string server_version_;
+  std::string status_written_;
+
+  /* D282, D283: the pinned command key and the ids already run. */
+  privsep::KeyStore keys_;
+  privsep::Ledger ledger_;
 
   /* Declared last so channels, which refer to shell_ctx_, go first. */
   std::unique_ptr<ssh::MasterStore> master_;

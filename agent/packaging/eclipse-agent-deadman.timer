@@ -1,0 +1,16 @@
+[X-Eclipse]
+Project=Eclipse - Security Operations Center
+Author=Rhythm113
+About=Starts eclipse-agent-deadman.service 10 s after boot and every 10 s after that (PLAN 14.19 D248). The switch releases a frozen process only when the agent's heartbeat is stale, so a running agent is never overridden.
+
+[Unit]
+Description=Run the Eclipse memory-forensics dead-man switch every 10 s
+
+[Timer]
+OnBootSec=10s
+OnUnitActiveSec=10s
+AccuracySec=1s
+Unit=eclipse-agent-deadman.service
+
+[Install]
+WantedBy=timers.target
