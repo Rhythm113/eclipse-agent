@@ -16,6 +16,7 @@
 #include "core/fsutil.hpp"
 #include "core/http.hpp"
 #include "core/load.hpp"
+#include "core/privops.hpp"
 
 namespace eclipse::collectors {
 
@@ -213,23 +214,23 @@ json tally_json(const std::map<std::string, std::uint64_t>& tally, std::size_t n
 
 /* Newest regular file in dir whose name has the prefix and suffix. */
 std::string newest(const std::string& dir, std::string_view prefix, std::string_view suffix) {
-  DIR* d = ::opendir(dir.c_str());
-  if (!d) return {};
+  /* A 0750 log folder is listed by the broker in collect (D314). */
+  std::vector<privops::DirEntry> ents;
+  if (!privops::list_dir(dir, ents)) return {};
   std::string best;
   std::int64_t best_m = -1;
-  while (auto* ent = ::readdir(d)) {
-    std::string_view n = ent->d_name;
+  for (const auto& ent : ents) {
+    std::string_view n = ent.name;
     if (!starts_with(n, prefix) || !ends_with(n, suffix)) continue;
     const auto path = fs::join(dir, n);
-    struct stat st {};
-    if (::lstat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+    const struct stat& st = ent.st;
+    if (!ent.stat_ok || !S_ISREG(st.st_mode)) continue;
     const auto m = static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1000 + st.st_mtim.tv_nsec / 1000000;
     if (m > best_m || (m == best_m && path > best)) {
       best_m = m;
       best = path;
     }
   }
-  ::closedir(d);
   return best;
 }
 

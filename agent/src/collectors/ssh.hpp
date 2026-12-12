@@ -27,6 +27,9 @@
 
 namespace eclipse::collectors {
 
+/* journalctl's field list; the broker's run table matches it (D314). */
+inline constexpr const char* kSshJournalFields = "--output-fields=MESSAGE,SYSLOG_IDENTIFIER,_PID";
+
 /* Turns one sshd message into an event. ts is the time of the line. */
 std::optional<Event> parse_sshd_message(std::string_view msg, std::int64_t ts);
 

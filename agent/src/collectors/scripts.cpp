@@ -43,6 +43,7 @@
 #include <set>
 
 #include "core/log.hpp"
+#include "core/privops.hpp"
 
 namespace eclipse::collectors::scripts {
 
@@ -475,6 +476,7 @@ void RunOutput::error(Sink& sink, const std::string& reason, const std::string& 
 struct ScriptsCollector::Run {
   std::string name;
   pid_t pid = -1;
+  std::uint64_t remote = 0; /* the broker's handle in the collect process (D314) */
   Fd out;
   Fd err;
   std::int64_t started_mono = 0;
@@ -494,8 +496,18 @@ struct ScriptsCollector::Run {
 ScriptsCollector::ScriptsCollector(const ScriptsOptions& opt, StateStore* state, Policy policy)
     : opt_(opt), state_(state), policy_(policy) {}
 
+void ScriptsCollector::kill_run(Run& r) {
+  if (r.remote != 0) {
+    if (privops::Broker* b = privops::broker()) b->run_kill(r.remote);
+    return;
+  }
+  ::kill(-r.pid, SIGKILL);
+  ::kill(r.pid, SIGKILL);
+}
+
 ScriptsCollector::~ScriptsCollector() {
   for (auto& r : runs_) {
+    if (r->remote != 0 && !r->exited) kill_run(*r);
     if (r->pid > 0 && !r->exited) {
       ::kill(-r->pid, SIGKILL);
       ::kill(r->pid, SIGKILL);
@@ -529,7 +541,19 @@ void ScriptsCollector::tick(std::int64_t wall_ms, Sink& sink) {
   if (!runs_.empty()) poll_runs(sink, mono);
   mono = mono_now_ms();
   if (mono >= next_scan_) {
-    scan(sink, mono);
+    if (privops::Broker* b = privops::broker()) {
+      /* The collect process: scripts.d is root-only; the broker checks it
+         and says what it found (D314). */
+      json snap;
+      std::string err;
+      if (b->script_list(snap, err)) {
+        apply_snapshot(snap, mono);
+      } else {
+        log::debug("scripts: the broker's list: ", err);
+      }
+    } else {
+      scan(sink, mono);
+    }
     next_scan_ = mono + policy_.scan_interval_ms;
   }
   start_due(sink, mono_now_ms());
@@ -877,6 +901,112 @@ void ScriptsCollector::scan(Sink& sink, std::int64_t mono) {
   scripts_ = std::move(next);
 }
 
+json ScriptsCollector::snapshot(Sink& sink) {
+  const std::int64_t mono = mono_now_ms();
+  if (!hashes_loaded_) {
+    hashes_loaded_ = true;
+    if (state_) {
+      json h = state_->get("scripts.hashes");
+      if (h.is_object()) hashes_ = std::move(h);
+    }
+  }
+  if (mono >= next_scan_) {
+    scan(sink, mono);
+    next_scan_ = mono + policy_.scan_interval_ms;
+  }
+  json list = json::array();
+  for (const auto& [key, sc] : scripts_) {
+    list.push_back({{"key", key},
+                    {"name", sc.name},
+                    {"file", sc.file},
+                    {"status", sc.status},
+                    {"reason", sc.reason},
+                    {"sha256", sc.sha256},
+                    {"config_sha256", sc.config_sha256},
+                    {"enabled", sc.spec.enabled},
+                    {"interval_sec", sc.spec.interval_sec},
+                    {"timeout_sec", sc.spec.timeout_sec},
+                    {"user", sc.spec.user},
+                    {"description", sc.spec.description}});
+  }
+  json out = {{"present", dir_present_}, {"scripts", std::move(list)}};
+  if (!dir_problem_.empty()) out["problem"] = dir_problem_;
+  return out;
+}
+
+bool ScriptsCollector::spawn(const std::string& name, Sink& sink, pid_t& pid, int& out_fd, int& err_fd,
+                             std::string& err) {
+  auto it = scripts_.find(name);
+  if (it == scripts_.end() || it->second.status != "ok") {
+    err = "no script " + name + " is ready to run";
+    return false;
+  }
+  std::string reason, detail;
+  if (!launch(it->second, sink, pid, out_fd, err_fd, reason, detail)) {
+    err = detail.empty() ? reason : detail;
+    return false;
+  }
+  return true;
+}
+
+void ScriptsCollector::apply_snapshot(const json& snap, std::int64_t mono) {
+  if (!snap.is_object()) return;
+  const bool present = snap.value("present", false);
+  const std::string problem = snap.value("problem", std::string());
+  if (present != dir_present_ || problem != dir_problem_) dirty_ = notify_ = true;
+  dir_present_ = present;
+  dir_problem_ = problem;
+  std::map<std::string, Script> next;
+  std::size_t count = 0;
+  const json empty = json::array();
+  const json& list = snap.contains("scripts") && snap.at("scripts").is_array() ? snap.at("scripts") : empty;
+  for (const auto& e : list) {
+    if (!e.is_object() || next.size() >= 4 * kMaxScripts) continue;
+    const std::string key = e.value("key", std::string());
+    if (key.empty()) continue;
+    Script s;
+    auto old = scripts_.find(key);
+    const bool was = old != scripts_.end();
+    if (was) s = old->second;
+    s.name = e.value("name", key);
+    s.file = e.value("file", std::string());
+    s.status = e.value("status", std::string("refused"));
+    s.reason = e.value("reason", std::string());
+    s.sha256 = e.value("sha256", std::string());
+    s.config_sha256 = e.value("config_sha256", std::string());
+    s.spec.enabled = e.value("enabled", true);
+    s.spec.interval_sec = std::max(1, e.value("interval_sec", 300));
+    s.spec.timeout_sec = std::max(1, e.value("timeout_sec", 30));
+    s.spec.user = e.value("user", std::string(kDefaultUser));
+    s.spec.description = e.value("description", std::string());
+    if (s.status != "ignored") ++count;
+    if (!was || old->second.status != s.status || old->second.reason != s.reason) dirty_ = notify_ = true;
+    if (s.status != "ok") {
+      s.next_run = 0;
+    } else if (s.next_run == 0) {
+      const auto stagger = static_cast<std::int64_t>((count - 1) % 30) * 1000;
+      s.next_run = mono + (was || policy_.first_delay_ms == 0 ? policy_.first_delay_ms : policy_.first_delay_ms + stagger);
+    } else if (was && old->second.spec.interval_sec != s.spec.interval_sec) {
+      s.next_run = std::min(s.next_run, mono + static_cast<std::int64_t>(s.spec.interval_sec) * 1000);
+    }
+    next[key] = std::move(s);
+  }
+  for (const auto& [n, sc] : scripts_) {
+    if (!next.count(n)) dirty_ = notify_ = true;
+  }
+  /* A script that is running keeps its record until the run ends. */
+  for (const auto& r : runs_) {
+    if (!next.count(r->name) && scripts_.count(r->name)) {
+      Script sc = scripts_[r->name];
+      sc.status = "refused";
+      sc.reason = "removed";
+      sc.next_run = 0;
+      next[r->name] = std::move(sc);
+    }
+  }
+  scripts_ = std::move(next);
+}
+
 void ScriptsCollector::start_due(Sink& sink, std::int64_t mono) {
   std::vector<Script*> due;
   for (auto& [n, s] : scripts_) {
@@ -892,19 +1022,60 @@ void ScriptsCollector::start_due(Sink& sink, std::int64_t mono) {
 }
 
 bool ScriptsCollector::start(Script& s, Sink& sink) {
-  auto run = std::make_unique<Run>(s.name, s.sha256);
-  run->started_mono = mono_now_ms();
-  run->started_wall = wall_now_ms();
+  const std::int64_t started_mono = mono_now_ms();
+  const std::int64_t started_wall = wall_now_ms();
   auto fail = [&](const std::string& reason, const std::string& detail) {
-    run->output.error(sink, reason, detail);
-    s.last_run = run->started_wall;
+    Run failed(s.name, s.sha256);
+    failed.output.error(sink, reason, detail);
+    s.last_run = started_wall;
     s.duration_ms = 0;
     s.exit_code = -1;
     s.result = reason;
     s.events = s.metrics = 0;
-    s.errors = run->output.errors();
-    s.last_error = run->output.last_error();
+    s.errors = failed.output.errors();
+    s.last_error = failed.output.last_error();
     dirty_ = true;
+    return false;
+  };
+  pid_t pid = -1;
+  std::uint64_t remote = 0;
+  int out_fd = -1, err_fd = -1;
+  if (privops::Broker* b = privops::broker()) {
+    /* The collect process: the broker checks the file again and starts
+       the script as its user (D314); the output is read here. */
+    privops::RunHandle h;
+    std::string err;
+    if (!b->script_run(s.name, h, err)) {
+      next_scan_ = 0;
+      return fail("exec_failed", err);
+    }
+    remote = h.id;
+    out_fd = h.fd;
+    err_fd = h.err_fd;
+  } else {
+    std::string reason, detail;
+    if (!launch(s, sink, pid, out_fd, err_fd, reason, detail)) return fail(reason, detail);
+  }
+  auto run = std::make_unique<Run>(s.name, s.sha256);
+  run->started_mono = started_mono;
+  run->started_wall = started_wall;
+  run->pid = pid;
+  run->remote = remote;
+  run->out.reset(out_fd);
+  run->err.reset(err_fd);
+  if (run->out.get() >= 0) ::fcntl(run->out.get(), F_SETFL, O_NONBLOCK);
+  if (run->err.get() >= 0) ::fcntl(run->err.get(), F_SETFL, O_NONBLOCK);
+  run->deadline = run->started_mono + static_cast<std::int64_t>(s.spec.timeout_sec) * 1000;
+  s.running = true;
+  runs_.push_back(std::move(run));
+  return true;
+}
+
+bool ScriptsCollector::launch(Script& s, Sink& sink, pid_t& pid_out, int& out_fd, int& err_fd, std::string& reason,
+                              std::string& detail) {
+  auto fail = [&](const std::string& r, const std::string& d) {
+    reason = r;
+    detail = d;
     return false;
   };
 
@@ -930,9 +1101,6 @@ bool ScriptsCollector::start(Script& s, Sink& sink) {
       note_change(sink, s, "modified", prev);
       hashes_[s.name] = {{"sha256", s.sha256}, {"config", s.config_sha256}};
       if (state_) state_->set("scripts.hashes", hashes_);
-      run = std::make_unique<Run>(s.name, s.sha256);
-      run->started_mono = mono_now_ms();
-      run->started_wall = wall_now_ms();
     }
     s.script_id = id;
   }
@@ -1064,14 +1232,9 @@ bool ScriptsCollector::start(Script& s, Sink& sink) {
     return fail("exec_failed", std::string(what) + ": " + errno_text(msg[1]) +
                                    (msg[0] == 6 && msg[1] == ENOENT ? " (is the interpreter in the #! line installed?)" : ""));
   }
-  ::fcntl(out_r.get(), F_SETFL, O_NONBLOCK);
-  ::fcntl(err_r.get(), F_SETFL, O_NONBLOCK);
-  run->pid = pid;
-  run->out = std::move(out_r);
-  run->err = std::move(err_r);
-  run->deadline = run->started_mono + static_cast<std::int64_t>(s.spec.timeout_sec) * 1000;
-  s.running = true;
-  runs_.push_back(std::move(run));
+  pid_out = pid;
+  out_fd = out_r.release();
+  err_fd = err_r.release();
   return true;
 }
 
@@ -1086,8 +1249,7 @@ void ScriptsCollector::poll_runs(Sink& sink, std::int64_t mono) {
         if (!r.killed && !r.output.feed(std::string_view(buf, static_cast<std::size_t>(n)), sink)) {
           r.killed = true;
           r.kill_reason = "too_much_output";
-          ::kill(-r.pid, SIGKILL);
-          ::kill(r.pid, SIGKILL);
+          kill_run(r);
         }
         continue;
       }
@@ -1109,23 +1271,36 @@ void ScriptsCollector::poll_runs(Sink& sink, std::int64_t mono) {
       break;
     }
     if (!r.exited) {
-      int st = 0;
-      const pid_t w = ::waitpid(r.pid, &st, WNOHANG);
-      if (w == r.pid) {
-        r.exited = true;
-        r.status = st;
+      if (r.remote != 0) {
+        bool done = false;
+        int st = 0;
+        privops::Broker* b = privops::broker();
+        if (!b || !b->run_wait(r.remote, done, st)) {
+          done = true;
+          st = SIGKILL; /* the broker lost it: counted as killed */
+        }
+        if (done) {
+          r.exited = true;
+          r.status = st;
+        }
+      } else {
+        int st = 0;
+        const pid_t w = ::waitpid(r.pid, &st, WNOHANG);
+        if (w == r.pid) {
+          r.exited = true;
+          r.status = st;
+        }
       }
     }
     if (!r.exited && !r.killed && mono >= r.deadline) {
       r.killed = true;
       r.kill_reason = "timeout";
-      ::kill(-r.pid, SIGKILL);
-      ::kill(r.pid, SIGKILL);
+      kill_run(r);
     }
     if (r.exited) {
       /* Whatever the script left in the pipe is read above; children it
          left behind are killed so they cannot hold the pipes open. */
-      ::kill(-r.pid, SIGKILL);
+      if (r.remote == 0) ::kill(-r.pid, SIGKILL);
       for (;;) {
         const ssize_t n = r.out_eof || r.out.get() < 0 ? 0 : ::read(r.out.get(), buf, sizeof buf);
         if (n <= 0) break;

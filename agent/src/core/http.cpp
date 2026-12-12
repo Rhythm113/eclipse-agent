@@ -22,6 +22,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include "core/privops.hpp"
+
 namespace eclipse::http {
 
 namespace {
@@ -375,6 +377,16 @@ bool parse_response(std::string_view raw, Response& out) {
   return true;
 }
 
+std::string request_text(const Url& u, const std::string& user, const std::string& password) {
+  std::string host_header = u.host.find(':') != std::string::npos ? "[" + u.host + "]" : u.host;
+  if (u.port != 80) host_header += ":" + std::to_string(u.port);
+  std::string req = "GET " + u.target + " HTTP/1.0\r\nHost: " + host_header +
+                    "\r\nUser-Agent: eclipse-agent\r\nAccept: */*\r\nConnection: close\r\n";
+  if (!user.empty()) req += "Authorization: Basic " + base64(user + ":" + password) + "\r\n";
+  req += "\r\n";
+  return req;
+}
+
 Response get(const std::string& url, const std::string& user, const std::string& password, int timeout_ms,
              std::size_t max_bytes) {
   Response r;
@@ -388,15 +400,21 @@ Response get(const std::string& url, const std::string& user, const std::string&
     return r;
   }
   const auto deadline = now_ms() + timeout_ms;
-  Fd fd(dial_tcp(u.host, u.port, deadline, r.error));
+  std::string req = request_text(u, user, password);
+  privops::Broker* broker = privops::broker();
+  /* The collect process has no network: the broker connects to the
+     configured status page, and with a user it also sends the request
+     with the password only it holds (D314). */
+  Fd fd(broker ? broker->status_connect(nlohmann::json{{"kind", "http"},
+                                                       {"host", u.host},
+                                                       {"port", u.port},
+                                                       {"target", u.target},
+                                                       {"auth", !user.empty()}},
+                                        r.error)
+               : dial_tcp(u.host, u.port, deadline, r.error));
   if (fd.get() < 0) return r;
-  std::string host_header = u.host.find(':') != std::string::npos ? "[" + u.host + "]" : u.host;
-  if (u.port != 80) host_header += ":" + std::to_string(u.port);
-  std::string req = "GET " + u.target + " HTTP/1.0\r\nHost: " + host_header +
-                    "\r\nUser-Agent: eclipse-agent\r\nAccept: */*\r\nConnection: close\r\n";
-  if (!user.empty()) req += "Authorization: Basic " + base64(user + ":" + password) + "\r\n";
-  req += "\r\n";
-  if (!send_all(fd.get(), req, deadline, r.error)) return r;
+  if (broker && !user.empty()) req.clear();
+  if (!req.empty() && !send_all(fd.get(), req, deadline, r.error)) return r;
   std::string raw;
   if (!recv_all(fd.get(), raw, max_bytes + 16384, deadline, r.error, [](const std::string&) { return false; })) {
     return r;
@@ -455,8 +473,10 @@ Response fcgi_get(const std::string& target, const std::string& script, const st
   const std::string where = target.substr(5);
   const auto deadline = now_ms() + timeout_ms;
   int raw_fd = -1;
+  privops::Broker* broker = privops::broker();
   if (!where.empty() && where.front() == '/') {
-    raw_fd = dial_unix(where, deadline, r.error);
+    raw_fd = broker ? broker->status_connect(nlohmann::json{{"kind", "unix"}, {"path", where}}, r.error)
+                    : dial_unix(where, deadline, r.error);
   } else {
     auto colon = where.rfind(':');
     if (colon == std::string::npos) {
@@ -481,7 +501,9 @@ Response fcgi_get(const std::string& target, const std::string& script, const st
       r.error = "bad port";
       return r;
     }
-    raw_fd = dial_tcp(host, port, deadline, r.error);
+    raw_fd = broker ? broker->status_connect(nlohmann::json{{"kind", "http"}, {"host", host}, {"port", port}, {"auth", false}},
+                                             r.error)
+                    : dial_tcp(host, port, deadline, r.error);
   }
   Fd fd(raw_fd);
   if (fd.get() < 0) return r;

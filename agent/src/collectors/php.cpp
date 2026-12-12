@@ -18,6 +18,7 @@
 
 #include "collectors/scripts.hpp"
 #include "core/fsutil.hpp"
+#include "core/privops.hpp"
 
 namespace eclipse::collectors::php {
 
@@ -580,7 +581,8 @@ bool session_var_names(std::string_view data, const std::string& handler, std::v
 std::string session_hash(std::string_view id) { return scripts::sha256_hex(id).substr(0, 12); }
 
 std::optional<std::string> read_prefix(const std::string& path, std::size_t max) {
-  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NOFOLLOW | O_NONBLOCK);
+  /* 0600 session files come from the broker in collect (D314). */
+  const int fd = privops::open_read(path, O_NOFOLLOW | O_NONBLOCK);
   if (fd < 0) return std::nullopt;
   std::string out;
   out.resize(max);

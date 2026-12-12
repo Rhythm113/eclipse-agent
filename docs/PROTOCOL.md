@@ -267,12 +267,15 @@ PLAN 14.23 adds the privilege separation state, sent by every agent from 0.1.4 o
 
 | Key              | Contents |
 |------------------|----------|
-| `privsep`        | `net_running`, `net_restarts`, `command_key` (a command key is pinned), `link`, `transport`, `net: {uid, cap_eff, no_new_privs, seccomp, namespaces}` while net runs, `error`. Stage 2 (14.23.2) adds `bpf: {running, restarts, caps, caps_why, landlock_abi, pins, tracepoint_ids, pid, uid, cap_eff, no_new_privs, seccomp, namespaces, error}` for the eBPF loader, on agents that run as root |
+| `privsep`        | `net_running`, `net_restarts`, `command_key` (a command key is pinned), `link`, `transport`, `net: {uid, cap_eff, no_new_privs, seccomp, namespaces}` while net runs, `error`. Stage 2 (14.23.2) adds `bpf: {running, restarts, caps, caps_why, landlock_abi, pins, tracepoint_ids, pid, uid, cap_eff, no_new_privs, seccomp, namespaces, error}` for the eBPF loader, on agents that run as root. Stage 3 (14.23.3) adds `collect: {running, restarts, pid, uid, cap_eff, no_new_privs, seccomp, namespaces, requests, refused, last_refusal, allowlist, error}` for the collect process. The network process adds this key, `emergency_ssh` and `mode` to the inventory collect sends, and drops any copy of them from collect |
 
 `caps` names the capabilities the bpf process holds (`cap_bpf,cap_perfmon,cap_net_admin`, or
 `cap_sys_admin,cap_net_admin` on kernels without CAP_BPF) and `caps_why` says why. A bpf process
 that died is started again after 1 to 60 s; each time the agent raises `agent.privsep.restart`
-(severity 6, `{process, reason}`), and the eBPF probes are off until it is back.
+(severity 6, `{process, reason}`), and the eBPF probes are off until it is back. A collect
+process that died is restarted the same way (`process` "collect"); what it had not yet sent is
+lost. The network process drops events from collect whose type starts with `agent.privsep.`,
+`agent.command`, `ssh.emergency.` or is `agent.stop`: only the broker sends those.
 
 `health` is `passed`, `failed` or `unknown`. Times are Unix milliseconds. `slug` is the token the
 metric names below use for that mount, disk or interface: lower case `[a-z0-9_]`, `/` becomes `root`.

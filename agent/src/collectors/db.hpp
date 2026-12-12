@@ -118,6 +118,9 @@ class Conn {
   void close();
   int fd() const { return fd_; }
   bool is_open() const { return fd_ >= 0; }
+  /* A socket the broker logged in (D311), and the hand-over back. */
+  void adopt(int fd);
+  int release();
 
   bool write_all(std::string_view data, std::int64_t deadline, std::string& err);
   /* Appends exactly n bytes to out, waiting for them. */

@@ -72,6 +72,10 @@ class NetProcess {
   void disconnect(const std::string& why, std::int64_t retry_in_ms);
   void handle_frame(const proto::Frame& f, std::int64_t now);
   void handle_broker(const proto::Frame& f);
+  /* PLAN 14.23.3 (D318): collect's frames: batches, the inventory, bundles. */
+  void handle_collect(const proto::Frame& f);
+  void take_batch(const std::string& payload, bool from_collect);
+  void to_collect(Msg m, const std::string& payload);
   void queue_server(std::uint16_t channel, proto::Type type, const std::string& payload);
   void push_batch(Batch b);
   bool spool_batch(const Batch& b);
@@ -88,6 +92,9 @@ class NetProcess {
   Config cfg_;
   enroll::Identity id_;
   std::unique_ptr<Channel> broker_;
+  std::unique_ptr<Channel> collect_; /* D313: from the broker's PEER */
+  nlohmann::json broker_inv_ = nlohmann::json::object();
+  std::string last_server_; /* the last Server facts, for a new collect */
   std::unique_ptr<Link> conn_;
   proto::FrameReader reader_;
   Phase phase_ = Phase::Disconnected;

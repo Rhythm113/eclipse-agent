@@ -159,6 +159,11 @@ class Client {
   std::string version_;
 };
 
+/* The broker's side of db_connect (PLAN 14.23.3, D311): reads the password
+   file, logs in and returns the socket (facts: version, thread_id), or -1
+   with err. */
+int broker_login(const MysqlOptions& o, nlohmann::json& facts, std::string& err);
+
 class MysqlCollector : public Collector {
  public:
   /* control: the dashboard's choice and discovery requests (Phase 20);

@@ -54,6 +54,9 @@ bool dechunk(std::string_view in, std::string& out);
 /* Splits a raw HTTP response. */
 bool parse_response(std::string_view raw, Response& out);
 
+/* The HTTP/1.0 GET request get() sends (the broker builds the Tomcat
+   one with the same text, D314). */
+std::string request_text(const Url& u, const std::string& user, const std::string& password);
 /* GET url with optional basic authentication (empty user: none). */
 Response get(const std::string& url, const std::string& user, const std::string& password, int timeout_ms,
              std::size_t max_bytes = 1u << 20);

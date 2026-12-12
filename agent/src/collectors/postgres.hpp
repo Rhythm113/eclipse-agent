@@ -120,6 +120,12 @@ class Client {
   int version_num_ = 0;
 };
 
+/* The broker's side of db_connect (PLAN 14.23.3, D311): reads the password
+   file, logs in and returns the socket (facts: version, version_num), or
+   -1 with err. */
+int broker_login(const PgOptions& o, const std::string& database, bool replication, nlohmann::json& facts,
+                 std::string& err);
+
 /* Section data shared by the collectors of all databases; they run on one
    thread, the lock is for safety only. */
 struct Shared {

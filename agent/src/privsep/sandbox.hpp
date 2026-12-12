@@ -35,6 +35,7 @@ namespace eclipse::privsep {
 
 inline constexpr const char* kNetUser = "eclipse-net";
 inline constexpr const char* kBpfUser = "eclipse-bpf";
+/* kCollectUser ("eclipse-collect") is in collectwire.hpp. */
 /* The fd the bpf child finds its pin folder on (D299). */
 inline constexpr int kChildPinFd = 5;
 
@@ -68,6 +69,9 @@ struct SpawnSpec {
   bool seqpacket = false;  /* SOCK_SEQPACKET channel (fds over SCM_RIGHTS) */
   bool memlock = false;    /* RLIMIT_MEMLOCK unlimited (kernels before 5.11) */
   int extra_fd = -1;       /* duplicated to kChildPinFd in the child */
+  /* The collect child (D312): it watches the host, so it keeps the host's
+     mount, PID and network namespaces and gets only new IPC and UTS. */
+  bool host_view = false;
 };
 
 struct Child {
@@ -77,7 +81,7 @@ struct Child {
 
 std::optional<Child> spawn(const SpawnSpec& spec, std::string& err);
 
-enum class Profile { Net, Attack, Bpf, BpfAttack };
+enum class Profile { Net, Attack, Bpf, BpfAttack, Collect, CollectAttack };
 
 struct LockFacts {
   bool landlock = false;

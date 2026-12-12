@@ -22,6 +22,7 @@
 #include "core/fsutil.hpp"
 #include "core/load.hpp"
 #include "core/log.hpp"
+#include "core/privops.hpp"
 #include "edr_events.h"
 
 namespace eclipse::collectors {
@@ -31,7 +32,24 @@ namespace L = edr_limits;
 
 namespace {
 
+/* Set when the broker's rate limit refused a /proc lookup (D311). */
+bool g_limited = false;
+
 std::string read_link(const std::string& p) {
+  /* /proc/PID/exe and cwd of another user's process come from the broker
+     in the collect process (D314). */
+  if (p.rfind("/proc/", 0) == 0) {
+    const auto slash = p.find('/', 6);
+    if (slash != std::string::npos && slash > 6 && p.find('/', slash + 1) == std::string::npos) {
+      const std::string num = p.substr(6, slash - 6);
+      if (num.size() <= 9 && num.find_first_not_of("0123456789") == std::string::npos) {
+        const std::string what = p.substr(slash + 1);
+        std::string out = privops::proc_link("/proc", std::stoi(num), what.c_str());
+        if (privops::limited()) g_limited = true;
+        return out;
+      }
+    }
+  }
   char buf[4096];
   const ssize_t n = ::readlink(p.c_str(), buf, sizeof(buf) - 1);
   if (n <= 0) return {};
@@ -483,15 +501,37 @@ std::string EdrCollector::user(std::uint32_t uid) {
   return name;
 }
 
-std::string EdrCollector::sha256_file(const std::string& path) {
+std::string EdrCollector::sha256_file(const std::string& path, std::uint32_t pid) {
   if (path.empty() || path[0] != '/') return {};
   struct stat st {};
-  if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return {};
-  if (static_cast<std::uint64_t>(st.st_size) > L::kMaxHashBytes) return {};
+  int fd = -1;
+  if (::stat(path.c_str(), &st) != 0) {
+    /* A binary this user cannot reach: the running process's own exe,
+       opened by the broker in the collect process (D314). */
+    if ((errno != EACCES && errno != EPERM) || pid == 0) return {};
+    fd = privops::proc_open("/proc", static_cast<int>(pid), "exe");
+    if (privops::limited()) g_limited = true;
+    if (fd < 0) return {};
+    if (::fstat(fd, &st) != 0) {
+      ::close(fd);
+      return {};
+    }
+  }
+  if (!S_ISREG(st.st_mode) || static_cast<std::uint64_t>(st.st_size) > L::kMaxHashBytes) {
+    if (fd >= 0) ::close(fd);
+    return {};
+  }
   const HashKey key{st.st_dev, st.st_ino, st.st_size,
                     static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec};
-  if (auto it = hashes_.find(key); it != hashes_.end()) return it->second;
-  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+  if (auto it = hashes_.find(key); it != hashes_.end()) {
+    if (fd >= 0) ::close(fd);
+    return it->second;
+  }
+  if (fd < 0) fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+  if (fd < 0 && (errno == EACCES || errno == EPERM) && pid != 0) {
+    fd = privops::proc_open("/proc", static_cast<int>(pid), "exe");
+    if (privops::limited()) g_limited = true;
+  }
   if (fd < 0) return {};
   EVP_MD_CTX* ctx = EVP_MD_CTX_new();
   bool ok = ctx && EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) == 1;
@@ -541,6 +581,7 @@ void EdrCollector::handle(const edr::Record& r, std::int64_t wall_ms, Sink& sink
   const std::string who = user(r.uid);
   switch (r.kind) {
     case edr::Kind::Exec: {
+      g_limited = false;
       Proc p;
       p.path = exec_path(r);
       p.args = edr::mask_args(r.argv);
@@ -573,8 +614,12 @@ void EdrCollector::handle(const edr::Record& r, std::int64_t wall_ms, Sink& sink
         cmd_->exec(c, sink);
       }
       if (!(kinds_ & EDR_KIND_EXEC)) return;
-      edr::Item it{"exec", {{"path", path}, {"sha256", sha256_file(path)}, {"parent", parent}, {"user", who}}};
-      observe(it, {{"args", args}}, r.pid, r.uid, args, wall_ms, sink);
+      edr::Item it{"exec", {{"path", path}, {"sha256", sha256_file(path, r.pid)}, {"parent", parent}, {"user", who}}};
+      json extra = {{"args", args}};
+      /* D311: the broker's rate limit kept /proc from confirming the
+         kernel's view; the path is the one the kernel event carried. */
+      if (g_limited) extra["proc_info"] = "limited";
+      observe(it, extra, r.pid, r.uid, args, wall_ms, sink);
       return;
     }
     case edr::Kind::Connect:

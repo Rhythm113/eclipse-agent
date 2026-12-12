@@ -166,6 +166,13 @@ class ScriptsCollector : public Collector {
   /* True while a script is running (tests). */
   bool busy() const { return !runs_.empty(); }
 
+  /* PLAN 14.23.3 (D314), the broker's side for the collect process: a scan
+     as tick() makes it (its script.changed and script.refused events go
+     to sink), as JSON for apply_snapshot(); and the start of a script the
+     last scan found ready, with its stdout and stderr pipes. */
+  nlohmann::json snapshot(Sink& sink);
+  bool spawn(const std::string& name, Sink& sink, pid_t& pid, int& out_fd, int& err_fd, std::string& err);
+
  private:
   struct FileId {
     dev_t dev = 0;
@@ -207,6 +214,10 @@ class ScriptsCollector : public Collector {
   struct Run;
 
   void scan(Sink& sink, std::int64_t mono);
+  /* The collect process: the broker's scan (D314). */
+  void apply_snapshot(const nlohmann::json& snap, std::int64_t mono);
+  bool launch(Script& s, Sink& sink, pid_t& pid, int& out_fd, int& err_fd, std::string& reason, std::string& detail);
+  void kill_run(Run& r);
   void start_due(Sink& sink, std::int64_t mono);
   bool start(Script& s, Sink& sink);
   void poll_runs(Sink& sink, std::int64_t mono);

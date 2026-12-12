@@ -23,6 +23,7 @@
 #include "collectors/collector.hpp"
 #include "collectors/scripts.hpp"
 #include "core/fsutil.hpp"
+#include "core/privops.hpp"
 #include "edr/edr.hpp"
 #include "memf/enforce.hpp"
 #include "memf_events.h"
@@ -35,13 +36,6 @@ using collectors::mono_now_ms;
 
 std::string proc_path(const std::string& root, int pid, const char* leaf) {
   return root + "/" + std::to_string(pid) + "/" + leaf;
-}
-
-std::string read_link(const std::string& path) {
-  char buf[4096];
-  ssize_t n = ::readlink(path.c_str(), buf, sizeof buf - 1);
-  if (n <= 0) return {};
-  return std::string(buf, static_cast<std::size_t>(n));
 }
 
 bool ends_with(std::string_view s, std::string_view suf) {
@@ -115,6 +109,16 @@ constexpr long kPidfdSendSignal = 424;
 
 bool signal_checked(const std::string& proc_root, int pid, std::uint64_t start_ticks, int sig) {
   if (pid <= 1) return false;
+  if (proc_root == "/proc") {
+    if (privops::Broker* b = privops::broker()) {
+      /* The collect process holds no CAP_KILL: the broker checks the
+         start time and stops or resumes (D314). */
+      const std::uint64_t now = privops::proc_start(proc_root, pid);
+      if (now == 0 || !ticks_match(now, start_ticks)) return false;
+      int err = 0;
+      return b->signal(pid, now, sig, err);
+    }
+  }
   /* D170: with a pidfd the start-time check and the signal name the same
      process, because the pidfd cannot follow a reused pid. A fake proc
      root (the tests) keeps the old check and kill. */
@@ -171,7 +175,7 @@ nlohmann::json process_tree(const std::string& proc_root, int pid) {
       Status ps;
       if (parse_status(*s, ps) && ps.has_uid) n["uid"] = ps.uid[0];
     }
-    auto exe = read_link(proc_path(proc_root, pid, "exe"));
+    auto exe = privops::proc_link(proc_root, pid, "exe");
     if (!exe.empty()) n["exe"] = printable(exe, procfs_limits::kMaxPath);
     out.push_back(std::move(n));
     if (pid == 1) break;
@@ -192,8 +196,10 @@ Collected collect(const CollectRequest& req) {
   };
 
   /* The executable first: it is the one thing that can vanish for good. */
-  c.exe_path = read_link(proc_path(root, pid, "exe"));
-  c.exe_fd = ::open(proc_path(root, pid, "exe").c_str(), O_RDONLY | O_CLOEXEC);
+  /* Another user's /proc entries come from the broker in the collect
+     process (D314). */
+  c.exe_path = privops::proc_link(root, pid, "exe");
+  c.exe_fd = privops::proc_open(root, pid, "exe");
   {
     std::string_view p = c.exe_path;
     c.copy_exe = ends_with(p, " (deleted)") || p.substr(0, 7) == "/memfd:" || temp_path(p);
@@ -226,12 +232,12 @@ Collected collect(const CollectRequest& req) {
     std::replace(cl.begin(), cl.end(), '\0', ' ');
     meta["cmdline"] = edr::mask_text(cl, 4096);
   }
-  meta["cwd"] = printable(read_link(proc_path(root, pid, "cwd")), procfs_limits::kMaxPath);
+  meta["cwd"] = printable(privops::proc_link(root, pid, "cwd"), procfs_limits::kMaxPath);
 
   /* Maps, then the region and the stack from /proc/PID/mem. */
   std::vector<MapEntry> maps;
   if (!late()) {
-    if (auto t = fs::read_file(proc_path(root, pid, "maps"), 8u << 20)) {
+    if (auto t = privops::proc_read(root, pid, "maps", 8u << 20)) {
       bool trunc = false;
       maps = parse_maps(*t, &trunc);
       c.bundle.maps = t->size() > bundle_limits::kMaxMaps ? t->substr(0, bundle_limits::kMaxMaps) : *t;
@@ -241,7 +247,7 @@ Collected collect(const CollectRequest& req) {
   }
 
   if (!late() && !maps.empty()) {
-    int mem = ::open(proc_path(root, pid, "mem").c_str(), O_RDONLY | O_CLOEXEC);
+    int mem = privops::proc_open(root, pid, "mem");
     if (mem >= 0) {
       std::uint64_t lo = 0, hi = 0, at = 0;
       std::string why;
@@ -303,22 +309,14 @@ Collected collect(const CollectRequest& req) {
   if (!late() && req.want_fds) {
     nlohmann::json fds = nlohmann::json::array();
     std::vector<std::pair<std::size_t, std::uint64_t>> socks;
-    std::string dir = root + "/" + std::to_string(pid) + "/fd";
-    if (DIR* d = ::opendir(dir.c_str())) {
-      std::vector<int> nums;
-      while (auto* ent = ::readdir(d)) {
-        std::uint64_t n = 0;
-        if (collectors::parse_u64(ent->d_name, n) && n < 1u << 30) nums.push_back(static_cast<int>(n));
-        if (nums.size() > collect_limits::kMaxFds * 4) break;
-      }
-      ::closedir(d);
-      std::sort(nums.begin(), nums.end());
-      if (nums.size() > collect_limits::kMaxFds) {
-        nums.resize(collect_limits::kMaxFds);
+    std::vector<std::pair<int, std::string>> links;
+    if (privops::proc_fd_links(root, pid, links)) {
+      std::sort(links.begin(), links.end());
+      if (links.size() > collect_limits::kMaxFds) {
+        links.resize(collect_limits::kMaxFds);
         meta["fds_truncated"] = true;
       }
-      for (int n : nums) {
-        auto link = read_link(dir + "/" + std::to_string(n));
+      for (const auto& [n, link] : links) {
         if (link.empty()) continue;
         auto t = parse_fd_link(link);
         nlohmann::json j = {{"fd", n}, {"kind", t.kind}};
@@ -351,7 +349,7 @@ Collected collect(const CollectRequest& req) {
   }
 
   if (!late() && req.want_env) {
-    if (auto t = fs::read_file(proc_path(root, pid, "environ"), 256u << 10)) {
+    if (auto t = privops::proc_read(root, pid, "environ", 256u << 10)) {
       bool trunc = false;
       meta["environ"] = parse_environ(*t, &trunc);
       if (trunc) meta["environ_truncated"] = true;

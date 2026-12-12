@@ -421,8 +421,7 @@ void SshCollector::choose_source() {
 
 void SshCollector::start_journal() {
   static const std::regex kCursor("^[A-Za-z0-9=;_-]{1,512}$");
-  std::vector<std::string> argv = {"/usr/bin/journalctl", "-f", "-q", "-o", "json", "--no-pager",
-                                   "--output-fields=MESSAGE,SYSLOG_IDENTIFIER,_PID"};
+  std::vector<std::string> argv = {"/usr/bin/journalctl", "-f", "-q", "-o", "json", "--no-pager", kSshJournalFields};
   std::string cursor;
   if (state_) {
     auto c = state_->get("ssh_journal_cursor");

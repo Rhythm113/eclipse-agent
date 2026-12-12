@@ -29,11 +29,14 @@
  * capability, and acts only on commands the server signed. Since stage 2
  * (14.23.2) the eBPF programs are loaded by another ("child bpf", user
  * eclipse-bpf) that holds only the capabilities eBPF needs and has no
- * network.
+ * network. Since stage 3 (14.23.3) every collector runs in a third
+ * ("child collect", user eclipse-collect) with no capability, no network
+ * and no exec; it asks the broker for what an ordinary user cannot do.
  */
 
 #include <openssl/crypto.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <signal.h>
 #include <termios.h>
 #include <unistd.h>
@@ -61,6 +64,8 @@
 #include "enroll/enroll.hpp"
 #include "memf/deadman.hpp"
 #include "privsep/bpfproc.hpp"
+#include "privsep/collectproc.hpp"
+#include "privsep/collectwire.hpp"
 #include "privsep/netproc.hpp"
 #include "privsep/sandbox.hpp"
 #include "privsep/selftest.hpp"
@@ -89,7 +94,7 @@ void usage(FILE* out) {
                "  eclipse-agent deadman [--config PATH]   (the dead-man switch, run by its timer)\n"
                "  eclipse-agent db-cleanup [--config PATH] [--all]\n"
                "  eclipse-agent install-service\n"
-               "  eclipse-agent ensure-users   (creates eclipse-net and eclipse-script; run by the unit)\n"
+               "  eclipse-agent ensure-users   (creates the agent's system users; run by the unit)\n"
                "  eclipse-agent setup [--config PATH] [--no-start]\n"
                "  eclipse-agent master status|set|clear [--config PATH] [--stdin]\n"
                "  eclipse-agent status [--config PATH]\n"
@@ -197,7 +202,10 @@ int cmd_run(const std::vector<std::string>& args) {
     return 1;
   }
   install_signals();
-  eclipse::Session session(cfg, *id);
+  /* The collect process parses the same text itself (PLAN 14.23.3 D317). */
+  std::string conf_text;
+  if (auto t = eclipse::fs::read_file(path, 4u << 20)) conf_text = *t;
+  eclipse::Session session(cfg, *id, std::move(conf_text));
   return session.run(g_stop);
 }
 
@@ -315,12 +323,26 @@ int cmd_deadman(const std::vector<std::string>& args) {
   }
   eclipse::memf::DeadmanInput in;
   in.state_dir = cfg.state_dir;
+  /* Since PLAN 14.23.3 (D316) the collect process keeps the ledger and the
+     heartbeat in its own folder; an older agent's are in state_dir. */
+  const std::string collect_dir = cfg.state_dir + "/collect";
+  struct stat cst {};
+  const bool in_collect = ::lstat(collect_dir.c_str(), &cst) == 0 && S_ISDIR(cst.st_mode) &&
+                          (eclipse::fs::exists(eclipse::memf::ledger_file(collect_dir)) ||
+                           eclipse::fs::exists(eclipse::memf::heartbeat_file(collect_dir)));
+  if (in_collect) in.state_dir = collect_dir;
   in.proc_root = "/proc";
   in.now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                   std::chrono::system_clock::now().time_since_epoch())
                   .count();
   in.grace_ms = 1000LL * cfg.memforensics.deadman_grace_sec;
   const auto r = eclipse::memf::run_deadman(in);
+  if (in_collect) {
+    /* What this root run wrote stays readable and writable by collect. */
+    for (const auto& f : {eclipse::memf::ledger_file(collect_dir), eclipse::memf::deadman_log_file(collect_dir)}) {
+      (void)::fchownat(AT_FDCWD, f.c_str(), cst.st_uid, cst.st_gid, AT_SYMLINK_NOFOLLOW);
+    }
+  }
   if (r.released || r.parents || r.gone) {
     eclipse::log::warn("deadman: the agent stopped heartbeating; resumed ", r.released, " frozen process(es) and ",
                        r.parents, " parent(s), ", r.gone, " already gone");
@@ -373,7 +395,8 @@ int cmd_install_service() {
     /* PLAN 14.23 D276: the users the link and the eBPF loader run as. */
     for (const auto& [user, comment] :
          {std::pair<const char*, const char*>{eclipse::privsep::kNetUser, "Eclipse agent network side"},
-          {eclipse::privsep::kBpfUser, "Eclipse agent eBPF loader"}}) {
+          {eclipse::privsep::kBpfUser, "Eclipse agent eBPF loader"},
+          {eclipse::privsep::kCollectUser, "Eclipse agent collectors"}}) {
       if (passwd_has(user)) continue;
       if (eclipse::privsep::create_system_user(user, comment)) {
         std::printf("created user %s\n", user);
@@ -526,7 +549,7 @@ int cmd_master(const std::vector<std::string>& args) {
 }
 
 /* Creates the users the agent runs parts of itself as (eclipse-net,
-   eclipse-script) when they are missing. The systemd unit runs it outside
+   eclipse-bpf, eclipse-collect, eclipse-script) when they are missing. The systemd unit runs it outside
    its sandbox before the agent starts, because /etc is read-only inside
    (PLAN 14.23 D276). */
 int cmd_ensure_users() {
@@ -537,6 +560,7 @@ int cmd_ensure_users() {
   int rc = 0;
   for (const auto& [user, comment] : {std::pair<const char*, const char*>{eclipse::privsep::kNetUser, "Eclipse agent network side"},
                                       {eclipse::privsep::kBpfUser, "Eclipse agent eBPF loader"},
+                                      {eclipse::privsep::kCollectUser, "Eclipse agent collectors"},
                                       {"eclipse-script", "Eclipse custom scripts"}}) {
     if (passwd_has(user)) continue;
     if (eclipse::privsep::create_system_user(user, comment)) {
@@ -574,6 +598,8 @@ int cmd_child(const std::vector<std::string>& args) {
   if (args.size() == 4 && args[0] == "bpf") return eclipse::privsep::bpf_main(args[1], args[2], args[3] == "pins", g_stop);
   if (args.size() == 1 && args[0] == "attack") return eclipse::privsep::attack_main();
   if (args.size() == 2 && args[0] == "attack-bpf") return eclipse::privsep::attack_bpf_main(args[1]);
+  if (args.size() == 2 && args[0] == "collect") return eclipse::privsep::collect_main(args[1], g_stop);
+  if (args.size() == 1 && args[0] == "attack-collect") return eclipse::privsep::attack_collect_main();
   (void)std::fprintf(stderr, "child: started by the agent itself\n");
   return 2;
 }

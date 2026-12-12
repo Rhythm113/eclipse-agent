@@ -28,6 +28,10 @@ int attack_main();
 /* The same from inside the bpf sandbox ("eclipse-agent child attack-bpf
    CAPS", PLAN 14.23.2 D305). */
 int attack_bpf_main(const std::string& caps_hex);
+/* "eclipse-agent child attack-collect" (PLAN 14.23.3 D320): the attacks of
+   a taken-over collect process, directly and through the broker's
+   requests on fd 3; reports on fd 5. */
+int attack_collect_main();
 
 /* Prints the broker's status file and what /proc says about both
    processes. */

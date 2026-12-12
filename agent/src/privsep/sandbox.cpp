@@ -364,6 +364,21 @@ class Filter {
     }
     ins_.push_back(BPF_STMT(BPF_RET | BPF_K, kDeny));
   }
+  /* socket(domain, type, protocol): allowed for this domain with one of
+     the protocols. */
+  void allow_socket(long nr, std::uint32_t domain, std::initializer_list<std::uint32_t> protocols) {
+    if (nr < 0) return;
+    const auto block = static_cast<std::uint8_t>(3 + 2 * protocols.size() + 1);
+    ins_.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<std::uint32_t>(nr), 0, block));
+    ins_.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, kArgLo0));
+    ins_.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, domain, 0, static_cast<std::uint8_t>(1 + 2 * protocols.size())));
+    ins_.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, kArgLo0 + 16));
+    for (auto v : protocols) {
+      ins_.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, v, 0, 1));
+      ins_.push_back(BPF_STMT(BPF_RET | BPF_K, kAllow));
+    }
+    ins_.push_back(BPF_STMT(BPF_RET | BPF_K, kDeny));
+  }
   /* Allowed when no bit of mask is set in the low 32 bits of arg n. */
   void allow_without(long nr, unsigned n, std::uint32_t mask) {
     if (nr < 0) return;
@@ -405,11 +420,14 @@ class Filter {
 #define NR(name) static_cast<long>(__NR_##name)
 
 bool is_bpf(Profile p) { return p == Profile::Bpf || p == Profile::BpfAttack; }
+bool is_collect(Profile p) { return p == Profile::Collect || p == Profile::CollectAttack; }
 
 void common_calls(Filter& f, Profile p) {
   const bool bpf = is_bpf(p);
-  /* The bpf child talks only over its socketpair: no connect, no bind. */
-  if (!bpf) {
+  const bool collect = is_collect(p);
+  /* The bpf and collect children talk only over the sockets the broker
+     gave them: no connect, no bind (D300, D312). */
+  if (!bpf && !collect) {
     for (long nr : {
 #ifdef __NR_connect
              NR(connect),
@@ -420,7 +438,7 @@ void common_calls(Filter& f, Profile p) {
          }) {
       f.allow(nr);
     }
-  } else {
+  } else if (bpf) {
     /* What libbpf loads, attaches and pins with (D300). libbpf 1.5 and
        later open an object with a placeholder fd from memfd_create. */
     for (long nr : {
@@ -788,6 +806,10 @@ void common_calls(Filter& f, Profile p) {
 #ifdef __NR_socket
   if (bpf) {
     f.allow_arg(NR(socket), 0, {AF_UNIX});
+  } else if (collect) {
+    /* D312: netlink route and sock_diag only, which an ordinary user can
+       only read; no IP or Unix socket of its own. */
+    f.allow_socket(NR(socket), AF_NETLINK, {0 /* NETLINK_ROUTE */, 4 /* NETLINK_SOCK_DIAG */});
   } else {
     f.allow_arg(NR(socket), 0, {AF_UNIX, AF_INET, AF_INET6, AF_NETLINK});
   }
@@ -968,7 +990,8 @@ std::optional<Child> spawn(const SpawnSpec& spec, std::string& err) {
   argv.push_back(nullptr);
   char* envp[] = {nullptr};
 
-  const unsigned long ns = CLONE_NEWNS | CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWPID;
+  const unsigned long ns =
+      spec.host_view ? (CLONE_NEWIPC | CLONE_NEWUTS) : (CLONE_NEWNS | CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWPID);
   long pid = -1;
   bool with_ns = false;
   /* The bpf child tries an empty network namespace first (D300). */
@@ -981,7 +1004,8 @@ std::optional<Child> spawn(const SpawnSpec& spec, std::string& err) {
     with_ns = pid >= 0;
   }
   if (pid < 0) pid = ::syscall(SYS_clone, SIGCHLD, nullptr, nullptr, nullptr, nullptr);
-  if (pid == 0) child_main(sv[1], exe, cwd, sp, with_ns, with_ns, argv.data(), envp);
+  const bool own_view = with_ns && !spec.host_view;
+  if (pid == 0) child_main(sv[1], exe, cwd, sp, own_view, own_view, argv.data(), envp);
   const int saved = errno;
   if (sp.extra_fd >= 0) ::close(sp.extra_fd);
   ::close(sv[1]);
@@ -1047,8 +1071,13 @@ bool lock_down(Profile p, const std::vector<std::string>& rw_dirs, std::uint64_t
       read.emplace_back(x);
     }
   }
+  if (is_collect(p)) {
+    /* D312: what the file modes let any local user read; writes only to
+       its folder, and nothing executed. */
+    read = {"/"};
+  }
   std::vector<std::string> rw;
-  if (p == Profile::Net || p == Profile::Bpf) rw = rw_dirs;
+  if (p == Profile::Net || p == Profile::Bpf || p == Profile::Collect) rw = rw_dirs;
   facts.landlock_abi = landlock(read, rw, why);
   facts.landlock = facts.landlock_abi > 0;
   Filter f;

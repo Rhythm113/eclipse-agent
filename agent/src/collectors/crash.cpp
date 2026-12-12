@@ -17,6 +17,7 @@
 
 #include "core/fsutil.hpp"
 #include "core/log.hpp"
+#include "core/privops.hpp"
 
 namespace eclipse::collectors {
 
@@ -28,14 +29,6 @@ constexpr std::size_t kMaxBuffer = 4u << 20;
 constexpr std::size_t kMaxMessage = 2048;
 constexpr std::int64_t kMinuteMs = 60000;
 constexpr int kMaxEventsPerMinute = 120;
-
-/* Lines worth a look. Upper case letters keep journalctl's --grep case
-   sensitive. */
-const char* kGrep =
-    "segfault at |general protection|traps: |stack smashing detected|buffer overflow detected|"
-    "free\\(\\)|malloc|realloc\\(\\)|munmap_chunk|corrupted |double free|tcache|Error in |"
-    "dumped core|called for pid|code=dumped|code=killed|KASAN|KFENCE|UBSAN|Oops|BUG|"
-    "stack-protector|detected buffer overflow|field-spanning write";
 
 bool has(std::string_view s, std::string_view needle) { return s.find(needle) != std::string_view::npos; }
 bool starts(std::string_view s, std::string_view p) { return s.substr(0, p.size()) == p; }
@@ -349,10 +342,7 @@ void CrashCollector::choose_source() {
 
 void CrashCollector::start_journal() {
   static const std::regex kCursor("^[A-Za-z0-9=;_-]{1,512}$");
-  std::vector<std::string> argv = {
-      "/usr/bin/journalctl", "-f", "-q", "-o", "json", "--no-pager",
-      std::string("--output-fields=MESSAGE,SYSLOG_IDENTIFIER,_PID,_UID,_COMM,_EXE,_SYSTEMD_UNIT,_TRANSPORT,") +
-          "COREDUMP_PID,COREDUMP_UID,COREDUMP_SIGNAL,COREDUMP_SIGNAL_NAME,COREDUMP_EXE,COREDUMP_COMM,COREDUMP_UNIT"};
+  std::vector<std::string> argv = {"/usr/bin/journalctl", "-f", "-q", "-o", "json", "--no-pager", kCrashJournalFields};
   std::string cursor;
   if (state_) {
     auto c = state_->get("crash_journal_cursor");
@@ -360,7 +350,7 @@ void CrashCollector::start_journal() {
   }
   if (!cursor.empty() && std::regex_match(cursor, kCursor)) argv.push_back("--after-cursor=" + cursor);
   else argv.push_back("--lines=0");
-  if (grep_) argv.push_back(std::string("--grep=") + kGrep);
+  if (grep_) argv.push_back(std::string("--grep=") + kCrashGrep);
   std::string err;
   child_ = proc::Child::spawn(argv, err);
   buf_.clear();
@@ -372,7 +362,8 @@ void CrashCollector::start_journal() {
 }
 
 void CrashCollector::open_kmsg() {
-  kmsg_fd_ = ::open("/dev/kmsg", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  /* Under dmesg_restrict the broker opens it for the collect process (D314). */
+  kmsg_fd_ = privops::open_read("/dev/kmsg", O_NONBLOCK);
   if (kmsg_fd_ < 0) {
     log::warn("crash collector: cannot open /dev/kmsg: ", std::strerror(errno));
     restart_at_ = mono_now_ms() + backoff_ms_;

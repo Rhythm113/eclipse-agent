@@ -66,8 +66,16 @@ enum class BpfOp {
   MfStatus,
   MfCheckLinks,
   MfShutdown,
-  Stop
+  Stop,
+  /* PLAN 14.23.3 (D313): the broker hands bpf its end of the collect
+     channel, and takes the watchdog's maps (mf_frozen, mf_lease). */
+  Peer,
+  MfFds
 };
+
+/* D313: the requests of the broker's channel; every other request comes
+   only on collect's channel. */
+bool bpf_control_op(BpfOp op);
 
 struct BpfRequest {
   BpfOp op = BpfOp::Stop;

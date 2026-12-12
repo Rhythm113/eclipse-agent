@@ -343,8 +343,7 @@ void SyslogCollector::choose_source() {
 void SyslogCollector::start_journal() {
   static const std::regex kCursor("^[A-Za-z0-9=;_-]{1,512}$");
   std::vector<std::string> argv = {
-      "/usr/bin/journalctl", "-f", "-q", "-o", "json", "--no-pager",
-      "--output-fields=MESSAGE,PRIORITY,SYSLOG_FACILITY,SYSLOG_IDENTIFIER,_PID,_COMM,_UID,_TRANSPORT,_SYSTEMD_UNIT",
+      "/usr/bin/journalctl", "-f", "-q", "-o", "json", "--no-pager", kSyslogJournalFields,
       "--priority=" + std::to_string(s_.min_priority)};
   std::string cursor;
   if (state_) {

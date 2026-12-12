@@ -132,6 +132,11 @@ void NetProcess::report_link(bool force) {
   last_report_ = key;
   next_report_ = now + kReportMs;
   (void)broker_->send(Msg::Link, j.dump());
+  to_collect(Msg::Link, j.dump());
+}
+
+void NetProcess::to_collect(Msg m, const std::string& payload) {
+  if (collect_ && !collect_->send(m, payload)) log::warn("net: collect channel full");
 }
 
 void NetProcess::queue_server(std::uint16_t channel, proto::Type type, const std::string& payload) {
@@ -346,7 +351,9 @@ void NetProcess::handle_frame(const proto::Frame& f, std::int64_t now) {
                 {"inventory_sec", int_field(j, "inventory_sec")},
                 {"command_key", str_field(j, "command_key")},
                 {"command_key_sig", str_field(j, "command_key_sig")}};
-      (void)broker_->send(Msg::Server, s.dump());
+      last_server_ = s.dump();
+      (void)broker_->send(Msg::Server, last_server_);
+      to_collect(Msg::Server, last_server_);
       report_link(true);
       return;
     }
@@ -357,6 +364,7 @@ void NetProcess::handle_frame(const proto::Frame& f, std::int64_t now) {
       auto hint = j.find("load");
       if (hint != j.end() && hint->is_number_integer()) {
         (void)broker_->send(Msg::Hint, json{{"load", hint->get<int>()}}.dump());
+        to_collect(Msg::Hint, json{{"load", hint->get<int>()}}.dump());
       }
       if (type == proto::Type::HeartbeatAck) return;
       auto it = j.find("seq");
@@ -385,6 +393,11 @@ void NetProcess::handle_frame(const proto::Frame& f, std::int64_t now) {
     default:
       break;
   }
+  /* Bundle acks belong to collect, which uploads (D318). */
+  if (to_collect_ok(f.channel, f.type)) {
+    if (collect_ && !collect_->send(f.channel, f.type, f.payload)) log::warn("net: collect channel full, dropped an ack");
+    return;
+  }
   /* Frames the broker owns. Commands and new channels only on an active
      session, as before the split. */
   if (!forward_to_broker_ok(f.channel, f.type)) {
@@ -410,28 +423,26 @@ void NetProcess::handle_broker(const proto::Frame& f) {
       if (j.is_object()) hello_info_ = std::move(j);
       return;
     }
-    case Msg::Batch: {
-      bool events = false;
-      int top = -1;
-      std::uint64_t count = 0;
-      std::string arr;
-      if (!parse_batch(f.payload, events, top, count, arr)) {
-        log::warn("net: malformed batch from the broker");
+    case Msg::Batch:
+      take_batch(f.payload, false);
+      return;
+    case Msg::Peer: {
+      const int fd = broker_->take_fd();
+      if (fd < 0) {
+        log::warn("net: PEER without a channel");
         return;
       }
-      if (phase_ == Phase::Pending) return;
-      Batch b;
-      b.seq = next_seq_++;
-      b.count = count;
-      b.top = events ? top : -1;
-      if (events && b.top >= 6) b.events = arr;
-      std::string msg = "{\"seq\":" + std::to_string(b.seq) + (events ? ",\"events\":" : ",\"samples\":") + arr + "}";
-      if (msg.size() > proto::kMaxPayload) {
-        log::warn("net: dropping an oversized batch from the broker");
-        return;
-      }
-      b.frame = proto::encode(proto::kChanTelemetry, events ? proto::Type::Events : proto::Type::Metrics, msg);
-      push_batch(std::move(b));
+      (void)::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL) | O_NONBLOCK);
+      (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+      collect_ = std::make_unique<Channel>(fd);
+      log::info("net: collect connected");
+      if (!last_server_.empty()) to_collect(Msg::Server, last_server_);
+      report_link(true);
+      return;
+    }
+    case Msg::BrokerInv: {
+      json j = json::parse(f.payload, nullptr, false);
+      if (j.is_object()) broker_inv_ = std::move(j);
       return;
     }
     case Msg::Stop:
@@ -441,6 +452,87 @@ void NetProcess::handle_broker(const proto::Frame& f) {
       log::warn("net: unknown broker message ", static_cast<int>(f.type));
       return;
   }
+}
+
+void NetProcess::take_batch(const std::string& payload, bool from_collect) {
+  bool events = false;
+  int top = -1;
+  std::uint64_t count = 0;
+  std::string arr;
+  if (!parse_batch(payload, events, top, count, arr)) {
+    log::warn("net: malformed batch from ", from_collect ? "collect" : "the broker");
+    return;
+  }
+  if (phase_ == Phase::Pending) return;
+  if (from_collect && events) {
+    /* D269, D318: the broker's own events never come from collect. */
+    json a = json::parse(arr, nullptr, false);
+    if (!a.is_array()) {
+      log::warn("net: malformed events from collect");
+      return;
+    }
+    json keep = json::array();
+    top = -1;
+    std::size_t dropped = 0;
+    for (auto& e : a) {
+      const std::string type = e.is_object() && e.contains("type") && e.at("type").is_string() ? e.at("type").get<std::string>() : "";
+      if (type.rfind("agent.privsep.", 0) == 0 || type.rfind("agent.command", 0) == 0 ||
+          type.rfind("ssh.emergency.", 0) == 0 || type == "agent.stop" || type.rfind("agent.heartbeat", 0) == 0) {
+        ++dropped;
+        continue;
+      }
+      if (e.is_object() && e.contains("severity") && e.at("severity").is_number_integer())
+        top = std::max(top, std::clamp(e.at("severity").get<int>(), 0, 15));
+      keep.push_back(std::move(e));
+    }
+    if (dropped) log::warn("net: dropped ", dropped, " event(s) from collect that only the broker sends");
+    if (keep.empty()) return;
+    count = keep.size();
+    arr = keep.dump(-1, ' ', false, json::error_handler_t::replace);
+  }
+  Batch b;
+  b.seq = next_seq_++;
+  b.count = count;
+  b.top = events ? top : -1;
+  if (events && b.top >= 6) b.events = arr;
+  std::string msg = "{\"seq\":" + std::to_string(b.seq) + (events ? ",\"events\":" : ",\"samples\":") + arr + "}";
+  if (msg.size() > proto::kMaxPayload) {
+    log::warn("net: dropping an oversized batch");
+    return;
+  }
+  b.frame = proto::encode(proto::kChanTelemetry, events ? proto::Type::Events : proto::Type::Metrics, msg);
+  push_batch(std::move(b));
+}
+
+void NetProcess::handle_collect(const proto::Frame& f) {
+  if (f.type >= 0x80) {
+    if (static_cast<Msg>(f.type) == Msg::Batch) take_batch(f.payload, true);
+    return;
+  }
+  if (!from_collect_ok(f.channel, f.type)) {
+    log::warn("net: collect sent frame type ", static_cast<int>(f.type), " that is not forwarded");
+    return;
+  }
+  if (phase_ != Phase::Active || !conn_) return;
+  if (static_cast<proto::Type>(f.type) == proto::Type::Inventory) {
+    json inv = json::parse(f.payload, nullptr, false);
+    if (!inv.is_object() || !inv.contains("host") || !inv.at("host").is_object()) {
+      log::warn("net: malformed inventory from collect");
+      return;
+    }
+    auto& host = inv["host"];
+    host.erase("privsep");
+    host.erase("emergency_ssh");
+    for (auto it = broker_inv_.begin(); it != broker_inv_.end(); ++it) host[it.key()] = it.value();
+    const std::string payload = inv.dump(-1, ' ', false, json::error_handler_t::replace);
+    if (payload.size() > proto::kMaxPayload) {
+      log::warn("net: dropping an oversized inventory");
+      return;
+    }
+    queue_server(proto::kChanTelemetry, proto::Type::Inventory, payload);
+    return;
+  }
+  queue_server(f.channel, static_cast<proto::Type>(f.type), f.payload);
 }
 
 int NetProcess::run(const std::atomic<bool>& stop) {
@@ -489,6 +581,10 @@ int NetProcess::run(const std::atomic<bool>& stop) {
       log::warn("net: broker channel closed");
       return 1;
     }
+    if (collect_ && collect_->want_write() && collect_->flush() != Channel::Io::Ok) {
+      log::info("net: collect went away");
+      collect_.reset();
+    }
 
     std::int64_t wait = 1000;
     if (!conn_) wait = std::clamp<std::int64_t>(next_connect_ - now, 0, 1000);
@@ -501,13 +597,17 @@ int NetProcess::run(const std::atomic<bool>& stop) {
     }
     if (conn_ && conn_->has_buffered()) wait = 0;
 
-    pollfd pfds[2];
+    pollfd pfds[3];
     nfds_t n = 0;
     pfds[n++] = {broker_->fd(), static_cast<short>(POLLIN | (broker_->want_write() ? POLLOUT : 0)), 0};
     if (conn_) {
       pfds[n] = {conn_->fd(), POLLIN, 0};
       if (conn_->want_pollout()) pfds[n].events |= POLLOUT;
       ++n;
+    }
+    const nfds_t collect_at = n;
+    if (collect_) {
+      pfds[n++] = {collect_->fd(), static_cast<short>(POLLIN | (collect_->want_write() ? POLLOUT : 0)), 0};
     }
     const int r = ::poll(pfds, n, static_cast<int>(wait));
     if (r < 0) {
@@ -534,7 +634,26 @@ int NetProcess::run(const std::atomic<bool>& stop) {
         break;
       }
     }
-    if (!conn_ || n < 2) continue;
+    if (collect_ && collect_at < n && (pfds[collect_at].revents & (POLLIN | POLLHUP | POLLERR))) {
+      const auto io = collect_->read_some();
+      proto::Frame f;
+      bool bad = false;
+      for (;;) {
+        const auto st = collect_->next(f);
+        if (st == proto::FrameReader::Status::NeedMore) break;
+        if (st == proto::FrameReader::Status::Error) {
+          log::warn("net: bad frame from collect; dropping its channel");
+          bad = true;
+          break;
+        }
+        handle_collect(f);
+      }
+      if (bad || io != Channel::Io::Ok) {
+        if (!bad) log::info("net: collect went away");
+        collect_.reset();
+      }
+    }
+    if (!conn_ || collect_at < 2) continue;
     if (pfds[1].revents & (POLLERR | POLLNVAL)) {
       disconnect("socket error", backoff_ms(attempt_++, jitter()));
       continue;

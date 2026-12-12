@@ -7,6 +7,7 @@
 
 #include "collectors/audit.hpp"
 
+#include <fcntl.h>
 #include <linux/audit.h>
 #include <linux/netlink.h>
 #include <sys/socket.h>
@@ -17,7 +18,10 @@
 #include <cerrno>
 #include <cstring>
 
+#include <nlohmann/json.hpp>
+
 #include "core/log.hpp"
+#include "core/privops.hpp"
 
 namespace eclipse::collectors::audit {
 
@@ -84,9 +88,62 @@ int request(int fd, std::uint16_t type, const void* data, std::size_t len, std::
   return ETIMEDOUT;
 }
 
+bool rule_allowed(std::uint32_t arch, const std::vector<std::uint64_t>& syscalls, const std::vector<RuleField>& extra,
+                  const std::string& key) {
+  struct Calls {
+    std::uint32_t arch;
+    std::vector<std::uint64_t> mod, cmd, memf;
+  };
+  /* The same numbers as modules.cpp, cmdmon.cpp and memf.cpp. */
+  static const Calls kCalls[] = {
+      {kArchX86_64, {175, 176, 313}, {59, 322, 231}, {59, 322, 42, 33, 292}},
+      {kArchI386, {128, 129, 350}, {11, 358, 252}, {11, 358, 362, 63, 330}},
+      {kArchAarch64, {105, 106, 273}, {221, 281, 94}, {221, 281, 203, 24}},
+  };
+  const Calls* c = nullptr;
+  for (const auto& k : kCalls) {
+    if (k.arch == arch) c = &k;
+  }
+  if (!c || syscalls.empty() || syscalls.size() > 8) return false;
+  const std::vector<std::uint64_t>* allowed = nullptr;
+  if (key == "eclipse_mod") {
+    allowed = &c->mod;
+    if (!extra.empty()) return false;
+  } else if (key == "eclipse_cmd") {
+    allowed = &c->cmd;
+    if (extra.size() != 1 || extra[0].field != AUDIT_LOGINUID || extra[0].op != AUDIT_NOT_EQUAL ||
+        extra[0].value != 4294967295U)
+      return false;
+  } else if (key == "eclipse_memf") {
+    allowed = &c->memf;
+    const bool by_uid = extra.size() == 1 && extra[0].field == AUDIT_UID && extra[0].op == AUDIT_EQUAL;
+    const bool stdio = extra.size() == 2 && extra[0].field == AUDIT_ARG1 &&
+                       extra[0].op == AUDIT_LESS_THAN_OR_EQUAL && extra[0].value == 2 &&
+                       extra[1].field == AUDIT_SUCCESS && extra[1].op == AUDIT_EQUAL && extra[1].value == 1;
+    if (!by_uid && !stdio) return false;
+  } else {
+    return false;
+  }
+  for (auto nr : syscalls) {
+    if (std::find(allowed->begin(), allowed->end(), nr) == allowed->end()) return false;
+  }
+  return true;
+}
+
 int exit_rule(int ctl_fd, bool remove, std::uint32_t arch, const std::vector<std::uint64_t>& syscalls,
               const std::vector<RuleField>& extra, const std::string& key) {
   if (extra.size() + 2 > AUDIT_MAX_FIELDS) return EINVAL;
+  if (privops::Broker* b = privops::broker()) {
+    /* Rule changes need the initial namespaces and CAP_AUDIT_CONTROL:
+       the broker sets them (D314). */
+    nlohmann::json fields = nlohmann::json::array();
+    for (const auto& f : extra) fields.push_back({f.field, f.op, f.value});
+    std::string err;
+    const nlohmann::json params = {{"remove", remove}, {"arch", arch}, {"syscalls", syscalls}, {"fields", fields}, {"key", key}};
+    if (b->audit_rules("exit_rule", params, err)) return 0;
+    log::debug("audit: broker refused a rule: ", err);
+    return EPERM;
+  }
   static std::uint32_t seq = 1000;
   std::vector<char> buf(sizeof(audit_rule_data) + key.size(), 0);
   auto* r = reinterpret_cast<audit_rule_data*>(buf.data());
@@ -121,6 +178,21 @@ int exit_rule(int ctl_fd, bool remove, std::uint32_t arch, const std::vector<std
 
 bool open(Sockets& s, std::string& err) {
   close(s);
+  if (privops::Broker* b = privops::broker()) {
+    nlohmann::json facts;
+    const int fd = b->audit_read(facts, err);
+    if (fd < 0) return false;
+    s.mcast = fd;
+    s.ctl = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (s.ctl < 0) {
+      err = err_text(errno);
+      close(s);
+      return false;
+    }
+    s.locked = facts.value("locked", false);
+    s.enabled_now = facts.value("enabled_now", false);
+    return true;
+  }
   s.ctl = ::socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_AUDIT);
   if (s.ctl < 0) {
     err = err_text(errno);

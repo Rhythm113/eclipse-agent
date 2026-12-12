@@ -7,6 +7,7 @@
 
 #include "core/fsutil.hpp"
 
+
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -14,6 +15,8 @@
 #include <cerrno>
 #include <random>
 #include <system_error>
+
+#include "core/privops.hpp"
 
 namespace eclipse::fs {
 
@@ -34,7 +37,8 @@ struct Fd {
 
 std::optional<std::string> read_file(const std::string& path, std::size_t max) {
   Fd f;
-  f.fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY);
+  /* A root-only file comes from the broker in the collect process. */
+  f.fd = privops::open_read(path);
   if (f.fd < 0) return std::nullopt;
   std::string out;
   char buf[8192];
@@ -115,7 +119,8 @@ void ensure_dir(const std::string& path, mode_t mode) {
 
 bool exists(const std::string& path) {
   struct stat st {};
-  return ::stat(path.c_str(), &st) == 0;
+  /* A file in a root-only folder is checked by the broker in collect. */
+  return privops::stat_path(path, st);
 }
 
 std::string join(const std::string& dir, std::string_view name) {

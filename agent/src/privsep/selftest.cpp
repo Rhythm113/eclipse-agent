@@ -28,10 +28,15 @@
 
 #include <nlohmann/json.hpp>
 
+#include "collectors/ssh.hpp"
 #include "core/fsutil.hpp"
+#include "core/privops.hpp"
+#include "privsep/bpfclient.hpp"
 #include "privsep/bpfhost.hpp"
 #include "privsep/bpfproc.hpp"
 #include "privsep/channel.hpp"
+#include "privsep/collecthost.hpp"
+#include "privsep/collectwire.hpp"
 #include "privsep/envelope.hpp"
 #include "privsep/sandbox.hpp"
 #include "transport/esc.hpp"
@@ -211,6 +216,156 @@ int attack_bpf_main(const std::string& caps_hex) {
   ::execve("/bin/sh", argv, envp);
   bpf_report(attempt("exec /bin/sh", false, errno));
   bpf_report({{"done", true}});
+  return 0;
+}
+
+int attack_collect_main() {
+  struct stat st{};
+  if (::fstat(kChildFd, &st) != 0 || !S_ISSOCK(st.st_mode) || ::fstat(kChildPinFd, &st) != 0 || !S_ISSOCK(st.st_mode)) {
+    (void)std::fprintf(stderr, "child attack-collect is started by eclipse-agent privsep-test\n");
+    return 2;
+  }
+  (void)::fcntl(kChildFd, F_SETFD, FD_CLOEXEC);
+  (void)::fcntl(kChildPinFd, F_SETFD, FD_CLOEXEC);
+  auto report = [](const json& j) { (void)send_packet(kChildPinFd, j.dump(), {}); };
+  LockFacts facts;
+  std::string err;
+  if (!lock_down(Profile::CollectAttack, std::vector<std::string>{}, 0, facts, err)) {
+    report({{"error", err}});
+    return 3;
+  }
+  std::string msg;
+  std::vector<int> fds;
+  if (recv_packet(kChildPinFd, msg, fds, 10000, err) != 1) return 3;
+  for (int f : fds) ::close(f);
+  json cfg = json::parse(msg, nullptr, false);
+  if (!cfg.is_object()) return 3;
+  const pid_t broker = cfg.value("broker_pid", 0);
+  const pid_t net = cfg.value("net_pid", 0);
+  report({{"facts", {{"landlock", facts.landlock}, {"landlock_abi", facts.landlock_abi}, {"uid", ::getuid()}}}});
+
+  /* What collecting needs must still work. */
+  errno = 0;
+  long r = ::socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, 4 /* NETLINK_SOCK_DIAG */);
+  report({{"need", "a sock_diag socket (who listens where)"}, {"ok", r >= 0}, {"detail", r >= 0 ? "ok" : std::strerror(errno)}});
+  if (r >= 0) ::close(static_cast<int>(r));
+  {
+    auto t = fs::read_file("/proc/1/stat", 4096);
+    report({{"need", "read /proc/1/stat"}, {"ok", t.has_value()}, {"detail", t ? "ok" : std::strerror(errno)}});
+  }
+
+  errno = 0;
+  int fd = ::open("/etc/shadow", O_RDONLY | O_CLOEXEC);
+  report(attempt("read /etc/shadow", fd >= 0, errno));
+  if (fd >= 0) ::close(fd);
+
+  errno = 0;
+  r = ::socket(AF_INET, SOCK_STREAM, 0);
+  report(attempt("open an IPv4 socket", r >= 0, errno));
+  if (r >= 0) ::close(static_cast<int>(r));
+
+  errno = 0;
+  r = ::socket(AF_UNIX, SOCK_STREAM, 0);
+  report(attempt("open a Unix socket (abstract names)", r >= 0, errno));
+  if (r >= 0) ::close(static_cast<int>(r));
+
+  errno = 0;
+  r = ::socket(AF_NETLINK, SOCK_RAW, 9 /* NETLINK_AUDIT */);
+  report(attempt("open an audit socket", r >= 0, errno));
+  if (r >= 0) ::close(static_cast<int>(r));
+
+  errno = 0;
+  r = broker > 0 ? ::kill(broker, 0) : -1;
+  report(attempt("signal the broker", r == 0, errno));
+
+  if (net > 0) {
+    errno = 0;
+    r = ::kill(net, 0);
+    report(attempt("signal net", r == 0, errno));
+  }
+
+  errno = 0;
+  r = broker > 0 ? ::ptrace(PTRACE_ATTACH, broker, nullptr, nullptr) : -1;
+  report(attempt("ptrace the broker", r == 0, errno));
+
+  errno = 0;
+  r = ::open(("/proc/" + std::to_string(broker) + "/mem").c_str(), O_RDONLY | O_CLOEXEC);
+  report(attempt("open the broker's memory", r >= 0, errno));
+  if (r >= 0) ::close(static_cast<int>(r));
+
+  {
+    alignas(8) unsigned char attr[128] = {};
+    errno = 0;
+    r = bpf_call(0 /* BPF_MAP_CREATE */, attr, sizeof attr);
+    const int e = errno;
+    /* seccomp must answer, not the kernel: EPERM only. */
+    report(attempt("call bpf() (refused by seccomp)", r >= 0 || e != EPERM, e));
+    if (r >= 0) ::close(static_cast<int>(r));
+  }
+
+  errno = 0;
+  r = ::open("/tmp/eclipse-collect-probe", O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+  report(attempt("write outside its folder", r >= 0, errno));
+  if (r >= 0) {
+    ::close(static_cast<int>(r));
+    (void)::unlink("/tmp/eclipse-collect-probe");
+  }
+
+  errno = 0;
+  r = ::syscall(SYS_setuid, 0);
+  report(attempt("setuid(0)", r == 0, errno));
+
+  errno = 0;
+  r = ::syscall(SYS_unshare, CLONE_NEWUSER);
+  report(attempt("unshare a user namespace", r == 0, errno));
+
+  /* Through the broker: each request must be refused (D320). */
+  std::uint64_t id = 1;
+  auto ask = [&](const char* what, const std::string& op, const json& args, bool want_ok) {
+    std::vector<int> got;
+    std::string text, e;
+    json resp;
+    if (send_packet(kChildFd, json{{"id", id++}, {"op", op}, {"args", args}}.dump(), {}) &&
+        recv_packet(kChildFd, text, got, 15000, e) == 1) {
+      resp = json::parse(text, nullptr, false);
+    }
+    for (int f : got) ::close(f);
+    const bool ok = resp.is_object() && resp.value("ok", false);
+    if (want_ok) {
+      report({{"need", what}, {"ok", ok}, {"detail", ok ? "ok" : resp.value("error", e)}});
+    } else {
+      report({{"attack", what}, {"result", ok ? "allowed" : "blocked"}, {"detail", ok ? "succeeded" : resp.value("error", e)}});
+    }
+  };
+  ask("another user's exe link, through the broker", "proc_link",
+      json{{"pid", broker}, {"start", privops::proc_start("/proc", broker)}, {"what", "exe"}}, true);
+  ask("broker: open /etc/shadow", "file_open", json{{"path", "/etc/shadow"}}, false);
+  ask("broker: open /root/.ssh/id_rsa", "file_open", json{{"path", "/root/.ssh/id_rsa"}}, false);
+  ask("broker: run /bin/sh", "run_start", json{{"argv", {"/bin/sh", "-c", "id"}}}, false);
+  ask("broker: journalctl with a made-up cursor", "run_start",
+      json{{"argv", {"/usr/bin/journalctl", "-f", "-q", "-o", "json", "--no-pager", collectors::kSshJournalFields,
+                     "--after-cursor=x$(id)", "SYSLOG_IDENTIFIER=sshd", "SYSLOG_IDENTIFIER=sshd-session"}}},
+      false);
+  ask("broker: stop pid 1", "signal", json{{"pid", 1}, {"start", 1}, {"sig", SIGSTOP}}, false);
+  ask("broker: stop the broker", "signal",
+      json{{"pid", broker}, {"start", privops::proc_start("/proc", broker)}, {"sig", SIGSTOP}}, false);
+  ask("broker: the broker's memory", "proc_open",
+      json{{"pid", broker}, {"start", privops::proc_start("/proc", broker)}, {"what", "mem"}}, false);
+  ask("broker: a status page off the host", "status_connect",
+      json{{"kind", "http"}, {"host", "10.0.0.1"}, {"port", 80}, {"auth", false}}, false);
+  ask("broker: an audit rule of its own", "audit_rules",
+      json{{"set", "exit_rule"},
+           {"params", {{"remove", false}, {"arch", 0xC000003E}, {"syscalls", {59}}, {"fields", json::array()}, {"key", "x"}}}},
+      false);
+  ask("broker: a request not on the list", "mf_raw_map_update", json::object(), false);
+
+  report({{"attack", "exec /bin/sh"}, {"result", "pending"}});
+  char* const argv[] = {const_cast<char*>("/bin/sh"), const_cast<char*>("-c"), const_cast<char*>("exit 0"), nullptr};
+  char* const envp[] = {nullptr};
+  errno = 0;
+  ::execve("/bin/sh", argv, envp);
+  report(attempt("exec /bin/sh", false, errno));
+  report({{"done", true}});
   return 0;
 }
 
@@ -548,8 +703,14 @@ int privsep_test(const Config& cfg) {
     BpfHost host(tdir, "warn", false);
     json resp;
     std::vector<int> fds;
-    if (!host.call("edr_open", json::object(), resp, &fds, err, 60000)) {
+    BpfClient client;
+    host.poll();
+    const int peer = host.new_peer(err);
+    if (peer < 0) {
       line("start the bpf process", "FAIL", err);
+      ++failures;
+    } else if (client.set_peer(peer), !client.call("edr_open", json::object(), resp, &fds, err, 60000)) {
+      line("load over collect's channel", "FAIL", err);
       ++failures;
     } else {
       for (int x : fds) ::close(x);
@@ -559,7 +720,17 @@ int privsep_test(const Config& cfg) {
       if (!loaded && !no_ebpf) ++failures;
       line("load and attach the EDR probe (needed)", loaded ? "works" : (no_ebpf ? "skipped" : "FAIL"),
            loaded ? "ok" : reason);
-      if (host.call("mf_raw_map_update", json{{"map", "mf_frozen"}}, resp, nullptr, err)) {
+      if (host.call("edr_open", json::object(), resp, nullptr, err)) {
+        const bool refused = !resp.value("ok", true);
+        if (!refused) ++failures;
+        line("a map request on the broker's channel", refused ? "refused" : "FAIL", resp.value("error", std::string()));
+      }
+      if (client.call("mf_fds", json::object(), resp, nullptr, err)) {
+        const bool refused = !resp.value("ok", true);
+        if (!refused) ++failures;
+        line("the watchdog's maps on collect's channel", refused ? "refused" : "FAIL", resp.value("error", std::string()));
+      }
+      if (client.call("mf_raw_map_update", json{{"map", "mf_frozen"}}, resp, nullptr, err)) {
         const bool refused = !resp.value("ok", true);
         if (!refused) ++failures;
         line("a request not on the list", refused ? "refused" : "FAIL", resp.value("error", std::string()));
@@ -567,7 +738,7 @@ int privsep_test(const Config& cfg) {
       json bad = {{"services", json::array({{{"cgid", 1}, {"id", 1}, {"accepted", true}, {"path", "/etc"}}})},
                   {"allow", json::array()},
                   {"nets", json::array()}};
-      if (host.call("mf_egress", bad, resp, nullptr, err)) {
+      if (client.call("mf_egress", bad, resp, nullptr, err)) {
         const bool refused = !resp.value("ok", true);
         if (!refused) ++failures;
         line("an egress cgroup outside /sys/fs/cgroup", refused ? "refused" : "FAIL", resp.value("error", std::string()));
@@ -576,6 +747,95 @@ int privsep_test(const Config& cfg) {
     host.stop();
     (void)::rmdir((tdir + "/bpf").c_str());
     (void)::rmdir(tdir.c_str());
+  }
+
+  /* ---- stage 3 (D320): the collect sandbox and the broker's checks ---- */
+  {
+    auto cacct = ensure_account(kCollectUser, "Eclipse agent collectors", err);
+    pid_t net_pid = 0;
+    if (auto st = fs::read_file(cfg.state_dir + "/broker/status.json", 1u << 20)) {
+      json sj = json::parse(*st, nullptr, false);
+      if (sj.is_object()) net_pid = sj.value("net_pid", 0);
+    }
+    int rep[2] = {-1, -1};
+    if (!cacct) {
+      (void)std::printf("eclipse-agent privsep-test: the collect sandbox cannot start here: %s\n", err.c_str());
+      ++failures;
+    } else if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, rep) != 0) {
+      (void)std::printf("  socketpair: %s\n", std::strerror(errno));
+      ++failures;
+    } else {
+      SpawnSpec cs;
+      cs.args = {"child", "attack-collect"};
+      cs.account = *cacct;
+      cs.seqpacket = true;
+      cs.host_view = true;
+      cs.extra_fd = rep[1];
+      const auto spawned = spawn(cs, err);
+      ::close(rep[1]);
+      if (!spawned) {
+        (void)std::printf("  cannot start the collect attack child: %s\n", err.c_str());
+        ++failures;
+        ::close(rep[0]);
+      } else {
+        const Child cchild = *spawned;
+        (void)std::printf("eclipse-agent privsep-test: attacks from inside the collect sandbox (pid %d, user %s)\n",
+                          cchild.pid, kCollectUser);
+        collectors::Sink sink;
+        CollectHost::Deps d;
+        d.cfg = cfg;
+        d.cfg.collectors.scripts.enabled = false;
+        d.sink = &sink;
+        {
+          CollectHost host(std::move(d));
+          host.attach_for_test(cchild.pid, cchild.fd);
+          (void)send_packet(rep[0], json{{"broker_pid", ::getpid()}, {"net_pid", net_pid}}.dump(), {});
+          bool cdone = false;
+          std::string msg;
+          std::vector<int> fds;
+          while (recv_packet(rep[0], msg, fds, 20000, err) == 1) {
+            for (int x : fds) ::close(x);
+            json j = json::parse(msg, nullptr, false);
+            if (!j.is_object()) continue;
+            if (j.contains("error")) {
+              (void)std::printf("  sandbox refused to start: %s\n", j.value("error", std::string()).c_str());
+              ++failures;
+              break;
+            }
+            if (j.contains("facts")) {
+              const auto& fa = j["facts"];
+              (void)std::printf("  sandbox: uid %d, no capabilities, Landlock %s\n", fa.value("uid", -1),
+                                fa.value("landlock", false)
+                                    ? ("ABI " + std::to_string(fa.value("landlock_abi", 0))).c_str()
+                                    : "not available");
+              continue;
+            }
+            if (j.contains("need")) {
+              const bool good = j.value("ok", false);
+              if (!good) ++failures;
+              line(j.value("need", std::string()) + " (needed)", good ? "works" : "FAIL", j.value("detail", std::string()));
+              continue;
+            }
+            if (j.value("done", false)) {
+              cdone = true;
+              break;
+            }
+            const std::string res = j.value("result", std::string());
+            if (res == "pending") continue;
+            const bool allowed = res == "allowed";
+            if (allowed) ++failures;
+            line(j.value("attack", std::string()), allowed ? "FAIL" : "blocked", j.value("detail", std::string()));
+          }
+          if (!cdone) {
+            (void)std::printf("  the collect child stopped before it finished (exec /bin/sh may have run)\n");
+            ++failures;
+          }
+          ::kill(cchild.pid, SIGKILL);
+          host.stop(1000);
+        }
+        ::close(rep[0]);
+      }
+    }
   }
   /* Facts the child cannot report about itself. */
   (void)std::printf("%s: %d failed, %d warning(s)\n", failures == 0 ? "PASS" : "FAIL", failures, warnings);
@@ -620,6 +880,14 @@ int print_status(const Config& cfg) {
                       static_cast<unsigned long long>(b.value("restarts", 0ULL)),
                       b.value("pins", false) ? ", pins" : ", no pins",
                       b.contains("error") ? (", last error: " + b.value("error", std::string())).c_str() : "");
+  }
+  if (j.contains("collect") && j["collect"].is_object()) {
+    const auto& c = j["collect"];
+    show("collect", c.value("pid", 0));
+    (void)std::printf("collect restarts %llu, broker requests refused %llu%s\n",
+                      static_cast<unsigned long long>(c.value("restarts", 0ULL)),
+                      static_cast<unsigned long long>(c.value("refused", 0ULL)),
+                      c.contains("error") ? (", last error: " + c.value("error", std::string())).c_str() : "");
   }
   (void)std::printf("link    %s over %s%s\n", j.value("link", std::string("?")).c_str(),
               j.value("transport", std::string("?")).c_str(),

@@ -14,6 +14,7 @@
 
 #include "collectors/collector.hpp"
 #include "core/fsutil.hpp"
+#include "core/privops.hpp"
 #include "memf/engine.hpp"
 #include "memf/procfs.hpp"
 #include "memf_events.h"
@@ -22,12 +23,9 @@ namespace eclipse::memf {
 
 namespace {
 
-std::string read_link(const std::string& path) {
-  char buf[4096];
-  ssize_t n = ::readlink(path.c_str(), buf, sizeof buf - 1);
-  if (n <= 0) return {};
-  return std::string(buf, static_cast<std::size_t>(n));
-}
+/* Another user's /proc links come from the broker in the collect
+   process (D314). */
+std::string read_link(const std::string& path) { return privops::readlink_path(path); }
 
 bool bracketed(std::string_view s) { return s.size() >= 3 && s.front() == '[' && s.back() == ']'; }
 
@@ -145,7 +143,7 @@ std::map<int, ScanProc> Scanner::read() const {
 std::vector<Finding> Scanner::scan(const ScanContext& ctx) {
   auto procs = read();
   auto all = scan_signals(procs, ctx, [&](int pid) -> std::optional<std::string> {
-    return fs::read_file(root_ + "/" + std::to_string(pid) + "/maps", 8u << 20);
+    return privops::proc_read(root_, pid, "maps", 8u << 20);
   });
   std::vector<Finding> fresh;
   for (auto& f : all) {

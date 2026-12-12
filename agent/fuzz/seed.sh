@@ -187,6 +187,22 @@ br '{"op":"mf_jit","args":{"inodes":[[1234567,2049]]}}' jit
 br '{"op":"mf_socket_exempt","args":{"entries":[[1234567,2049,8080]]}}' exempt
 br '{"op":"mf_egress","args":{"services":[{"cgid":77,"id":1,"accepted":true,"path":"/sys/fs/cgroup/system.slice/nginx.service"}],"allow":[{"cgid":77,"addr":"00000000000000000000ffff7f000001","prefix":128,"ports":[5432]}],"nets":[{"addr":"00000000000000000000ffff0a000000","prefix":104,"flags":1}]}}' egress
 br '{"op":"mf_mark","args":{"pid":4321,"bits":128}}' mark
+cr() { printf '%s' "$1" | seed fuzz_collectreq "$2"; }
+cr '{"id":1,"op":"file_open","args":{"path":"/var/log/auth.log"}}' file-open
+cr '{"id":2,"op":"file_list","args":{"path":"/var/lib/php/sessions","from":0}}' file-list
+cr '{"id":3,"op":"file_stat","args":{"path":"/var/www/html/index.php","follow":false}}' file-stat
+cr '{"id":4,"op":"proc_open","args":{"pid":4321,"start":987654,"what":"maps"}}' proc-open
+cr '{"id":5,"op":"signal","args":{"pid":4321,"start":987654,"sig":19}}' signal
+cr '{"id":6,"op":"run_start","args":{"argv":["/usr/bin/journalctl","--version"]}}' run-start
+cr '{"id":7,"op":"db_connect","args":{"engine":"postgresql","database":"shop","replication":true}}' db-connect
+cr '{"id":8,"op":"status_connect","args":{"kind":"http","host":"127.0.0.1","port":8080,"auth":true,"target":"/manager/text/list"}}' status
+cr '{"id":9,"op":"audit_rules","args":{"set":"exit_rule","params":{"remove":false,"arch":3221225534,"syscalls":[59,322,231],"fields":[[9,2,4294967295]],"key":"eclipse_cmd"}}}' audit
+cr '{"id":10,"op":"command_result","args":{"cid":"c-1","result":{"ok":true,"data":{"learning":false}}}}' result
+ra() { printf "$1" | seed fuzz_runargv "$2"; }
+ra '/usr/bin/apt-get\0-s\0-q\0-o\0Debug::NoLocking=1\0-o\0Dir::Cache::pkgcache=\0-o\0Dir::Cache::srcpkgcache=\0dist-upgrade' apt
+ra '/usr/bin/journalctl\0-f\0-q\0-o\0json\0--no-pager\0--output-fields=MESSAGE,SYSLOG_IDENTIFIER,_PID\0--lines=0\0SYSLOG_IDENTIFIER=sshd\0SYSLOG_IDENTIFIER=sshd-session' journal-ssh
+ra '/usr/sbin/smartctl\0-j\0-a\0-n\0standby\0-d\0sat\0/dev/sda' smart
+ra '/usr/bin/zypper\0--non-interactive\0--no-refresh\0-q\0list-updates' zypper
 regress fuzz_web_status regress-start-time-overflow \
   'AXsicG9vbCI6Ind3dyIsInByb2Nlc3MgbWFuYWdlciI6ImR5bmFtaWMiLCJzdGFydCB0aW1lIjoxNjk5OTkxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExNzExMiwibGlzdGVuIHF1ZXVlZGxlIHByb3VlIjowLCJjZXNzZXMiOjEsImFjdGl2ZSBwcm9jZXNzZXMiOjEsInRvdGFsIHByb2Nlc3NlcyI6MiwibWF4IGNoaWxkcmVvdyByZXF1ZXN0cyI6MH0='
 regress fuzz_binlog regress-bit-shift \

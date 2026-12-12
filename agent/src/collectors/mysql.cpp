@@ -9,6 +9,7 @@
 #include "collectors/mysql.hpp"
 
 #include <openssl/bio.h>
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/rsa.h>
@@ -21,6 +22,7 @@
 
 #include "core/load.hpp"
 #include "core/log.hpp"
+#include "core/privops.hpp"
 
 namespace eclipse::collectors::mysql {
 
@@ -923,6 +925,16 @@ void Client::close() {
 
 bool Client::connect(const MysqlOptions& o, const std::string& password, std::int64_t deadline, std::string& err) {
   close();
+  if (privops::Broker* b = privops::broker()) {
+    /* D311: the broker logs in; the password never reaches collect. */
+    nlohmann::json facts;
+    const int fd = b->db_connect("mysql", "", false, facts, err);
+    if (fd < 0) return false;
+    conn_.adopt(fd);
+    version_ = printable(facts.value("version", std::string()), 64);
+    thread_id_ = facts.value("thread_id", std::uint32_t{0});
+    return true;
+  }
   if (!conn_.open(o.socket, o.host, o.port != 0 ? o.port : 3306, deadline, err)) return false;
   if (!authenticate(o, password, deadline, err)) {
     close();
@@ -1208,7 +1220,8 @@ void MysqlCollector::stop(const std::string& why, std::int64_t now) {
 bool MysqlCollector::start(std::int64_t now, Sink& sink) {
   (void)sink;
   std::string err;
-  if (!db::read_password(opt_.password_file, password_, err)) {
+  /* In the collect process the broker reads the file and logs in (D311). */
+  if (!privops::broker() && !db::read_password(opt_.password_file, password_, err)) {
     stop("password file: " + err, now);
     return false;
   }
@@ -1867,6 +1880,22 @@ void MysqlCollector::tick(std::int64_t wall, Sink& sink) {
   } else if (now - last_report_ >= 300000) {
     report(wall, sink, false);
   }
+}
+
+/* The broker's side of db_connect (D311): log in as the collector would
+   and hand over the socket. */
+int broker_login(const MysqlOptions& o, nlohmann::json& facts, std::string& err) {
+  std::string password;
+  if (!db::read_password(o.password_file, password, err)) {
+    err = "password file: " + err;
+    return -1;
+  }
+  Client c;
+  const bool ok = c.connect(o, password, mono_now_ms() + 10000, err);
+  if (!password.empty()) OPENSSL_cleanse(password.data(), password.size());
+  if (!ok) return -1;
+  facts = {{"version", c.server_version()}, {"thread_id", c.thread_id()}};
+  return c.conn().release();
 }
 
 }

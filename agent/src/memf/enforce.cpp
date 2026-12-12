@@ -27,6 +27,7 @@
 #include "core/fsutil.hpp"
 #include "core/log.hpp"
 #include "core/process.hpp"
+#include "core/privops.hpp"
 #include "memf/collect.hpp"
 #include "memf/procfs.hpp"
 #include "memf_events.h"
@@ -378,8 +379,19 @@ std::vector<std::string> agent_peers(const std::string& proc_root) {
   std::vector<actions::TcpConn> conns;
   std::string err;
   if (!actions::tcp_dump(conns, err)) return out;
-  const auto mine = actions::socket_inodes(proc_root, static_cast<int>(::getpid()));
-  const std::set<std::uint64_t> own(mine.begin(), mine.end());
+  /* Every agent process: the link lives in net since the split (D314). */
+  std::set<std::uint64_t> own;
+  for (int pid : privops::agent_pids()) {
+    std::vector<std::pair<int, std::string>> links;
+    if (!privops::proc_fd_links(proc_root, pid, links)) continue;
+    for (const auto& l : links) {
+      const std::string& v = l.second;
+      std::uint64_t ino = 0;
+      if (v.size() > 9 && v.rfind("socket:[", 0) == 0 && v.back() == ']' &&
+          collectors::parse_u64(std::string_view(v).substr(8, v.size() - 9), ino))
+        own.insert(ino);
+    }
+  }
   for (const auto& c : conns)
     if (own.count(c.inode)) out.push_back(c.remote);
   return out;
@@ -452,7 +464,9 @@ void Enforcer::expire(std::int64_t now_ms) {
 void Enforcer::withdraw() {
   const bool had = !blocks_.empty();
   blocks_.clear();
-  if (fs::exists(nft_)) {
+  /* The collect process runs no program: the broker withdraws the table
+     at its start (D315). */
+  if (!privops::broker() && fs::exists(nft_)) {
     /* Deleting a table that is not there fails; that is the usual case. */
     (void)proc::run_input({nft_, "-f", "-"}, "delete table inet eclipse_memf\n", kToolTimeoutMs);
   }
@@ -539,7 +553,7 @@ json Enforcer::act(const EnforceRequest& req, std::int64_t now_ms) {
 
   /* 2. The processes: later descendants, then (not soft) the process. */
   auto kill_one = [&](int p, std::uint64_t start) {
-    if (p <= 1 || p == static_cast<int>(::getpid())) return;
+    if (p <= 1 || privops::is_agent_pid(p)) return;
     if (signal_checked(proc_root_, p, start, SIGKILL)) killed.push_back(p);
   };
   for (int pass = 0; pass < 2; ++pass) {

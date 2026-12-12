@@ -27,6 +27,7 @@
 #include <atomic>
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <memory>
 #include <string>
 #include <vector>
@@ -45,6 +46,7 @@
 #include "memf/control.hpp"
 #include "enroll/enroll.hpp"
 #include "privsep/bpfhost.hpp"
+#include "privsep/collecthost.hpp"
 #include "privsep/channel.hpp"
 #include "privsep/envelope.hpp"
 #include "privsep/sandbox.hpp"
@@ -70,7 +72,9 @@ Intervals clamp_intervals(int heartbeat_sec, int metrics_sec, int inventory_sec)
 
 class Session {
  public:
-  Session(Config cfg, enroll::Identity id);
+  /* conf_text: the text of agent.conf, which the collect process parses
+     itself (PLAN 14.23.3 D317). */
+  Session(Config cfg, enroll::Identity id, std::string conf_text = {});
   ~Session();
 
   /* Runs until stop becomes true. Returns a process exit code. */
@@ -79,11 +83,16 @@ class Session {
  private:
   void send(std::uint16_t channel, proto::Type type, const std::string& payload);
   void send_private(privsep::Msg m, const std::string& payload);
-  void send_inventory();
-  void enqueue_metrics(const std::vector<collectors::Sample>& samples);
   void enqueue_events(const std::vector<collectors::Event>& events);
-  void start_collectors();
-  void drain_collectors(std::int64_t now);
+  /* PLAN 14.23.3: the bpf and collect processes; the collectors run in
+     collect. */
+  void start_children();
+  void drain_broker(std::int64_t now);
+  void service_collect(std::int64_t now);
+  void service_peers();
+  void send_broker_inv();
+  void update_pids();
+  void finish_command(const std::string& id, const nlohmann::json& result);
 
   /* The net process. */
   bool link_active() const { return net_ != nullptr && net_phase_ == "active"; }
@@ -126,39 +135,26 @@ class Session {
 
   Config cfg_;
   enroll::Identity id_;
-  collectors::SystemCollector collector_;
+  std::string conf_text_;
+  /* The broker's own events: host actions, privsep, emergency SSH. */
   collectors::Sink sink_;
-  /* PLAN 14.23.2: the bpf process. Declared before the hub so it outlives
-     the remote probes the collectors hold. */
+  /* PLAN 14.23.2: the bpf process. */
   std::unique_ptr<privsep::BpfHost> bpf_;
-  std::unique_ptr<StateStore> state_;
-  std::unique_ptr<collectors::Hub> hub_;
-  /* Phase 14: EDR learning switch and profile, set by edr.set; shared with
-     the EDR collector. Created before the collectors start. */
-  std::shared_ptr<edr::Control> edr_;
-  /* Phase 16: the dns.set switch, shared with the EDR collector. */
-  std::shared_ptr<edr::DnsControl> dns_;
-  std::shared_ptr<collectors::cmdmon::CommandControl> cmd_control_;
-  std::shared_ptr<collectors::SyslogControl> syslog_;
-  /* Phase 20: the Database page's choice (db.set, db.discover). */
-  std::shared_ptr<collectors::db::DbControl> db_control_;
-  /* PLAN 14.7: memf.set (D214). */
-  std::shared_ptr<memf::Control> memf_control_;
+  /* PLAN 14.23.3: the collect process, which runs every collector and
+     sends its events, inventory and bundles to net itself (D318). */
+  std::unique_ptr<privsep::CollectHost> collect_;
+  /* Setters handed to collect: id -> (signed, deadline). */
+  std::map<std::string, std::pair<bool, std::int64_t>> pending_cmds_;
+  /* Collect's net channels waiting for the broker's loop (D313). */
+  std::mutex peer_mu_;
+  std::vector<int> peer_q_;
+  std::atomic<bool> net_alive_{false};
+  std::string broker_inv_sent_;
+  std::vector<int> pids_sent_;
   /* Phase 21: host actions, on their own thread. */
   std::unique_ptr<actions::Runner> actions_;
-  /* PLAN 14.13: the load guard. */
-  std::unique_ptr<load::Guard> guard_;
-  /* PLAN 14.7: forensic bundle upload (D213); stays with the broker so net
-     never reads process memory at rest (D279). */
-  std::unique_ptr<transport::BundleUploader> uploader_;
-  void pump_bundles(std::int64_t now);
-  bool inventory_dirty_ = false;
-  std::int64_t last_inventory_ = 0;
-  std::string pkg_digest_sent_; /* package list digest sent on this connection */
   std::int64_t next_drain_ = 0;
   Intervals iv_;
-  std::int64_t next_sample_ = 0;
-  std::int64_t next_inventory_ = 0;
 
   /* The net process and what it last reported (D280). */
   std::unique_ptr<privsep::Channel> net_;

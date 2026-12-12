@@ -8,6 +8,7 @@
 
 #include "core/process.hpp"
 
+
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -22,6 +23,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+
+#include "core/privops.hpp"
 
 namespace eclipse::proc {
 
@@ -188,8 +191,17 @@ Result collect(const std::vector<std::string>& argv, int timeout_ms, std::size_t
     return r;
   }
   int fd = -1;
-  pid_t pid = start(argv, fd, r.error, input, merge_err);
-  if (pid < 0) return r;
+  pid_t pid = -1;
+  /* In the collect process the broker starts the program (D314). */
+  privops::Broker* broker = input == nullptr ? privops::broker() : nullptr;
+  privops::RunHandle h;
+  if (broker) {
+    if (!broker->run_start(argv, h, r.error)) return r;
+    fd = h.fd;
+  } else {
+    pid = start(argv, fd, r.error, input, merge_err);
+    if (pid < 0) return r;
+  }
   r.started = true;
 
   const auto deadline = mono_ms() + timeout_ms;
@@ -229,8 +241,29 @@ Result collect(const std::vector<std::string>& argv, int timeout_ms, std::size_t
     break;
   }
   ::close(fd);
-  if (r.timed_out || r.truncated || !r.error.empty()) kill_group(pid);
-  r.exit_code = reap(pid);
+  if (broker) {
+    if (r.timed_out || r.truncated || !r.error.empty()) broker->run_kill(h.id);
+    r.exit_code = -1;
+    /* The broker reaps it; its exit code follows the end of its output. */
+    const auto until = mono_ms() + 5000;
+    for (;;) {
+      bool done = false;
+      int status = 0;
+      if (!broker->run_wait(h.id, done, status)) break;
+      if (done) {
+        r.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        break;
+      }
+      if (mono_ms() >= until) {
+        broker->run_kill(h.id);
+        break;
+      }
+      ::poll(nullptr, 0, 20);
+    }
+  } else {
+    if (r.timed_out || r.truncated || !r.error.empty()) kill_group(pid);
+    r.exit_code = reap(pid);
+  }
   if (r.timed_out) r.error = argv[0] + " timed out after " + std::to_string(timeout_ms / 1000) + " s";
   return r;
 }
@@ -248,7 +281,19 @@ Result run_input(const std::vector<std::string>& argv, const std::string& input,
 
 void cancel_all() { g_cancel.store(true); }
 
+pid_t spawn_piped(const std::vector<std::string>& argv, int& read_fd, std::string& err) {
+  return start(argv, read_fd, err);
+}
+
+void kill_tree(pid_t pid) { kill_group(pid); }
+
 std::unique_ptr<Child> Child::spawn(const std::vector<std::string>& argv, std::string& err) {
+  if (privops::Broker* b = privops::broker()) {
+    privops::RunHandle h;
+    if (!b->run_start(argv, h, err)) return nullptr;
+    (void)::fcntl(h.fd, F_SETFL, ::fcntl(h.fd, F_GETFL) | O_NONBLOCK);
+    return std::unique_ptr<Child>(new Child(-1, h.fd, h.id));
+  }
   int fd = -1;
   pid_t pid = start(argv, fd, err);
   if (pid < 0) return nullptr;
@@ -257,6 +302,10 @@ std::unique_ptr<Child> Child::spawn(const std::vector<std::string>& argv, std::s
 
 Child::~Child() {
   if (fd_ >= 0) ::close(fd_);
+  if (remote_ != 0) {
+    if (privops::Broker* b = privops::broker()) b->run_kill(remote_);
+    return;
+  }
   kill_group(pid_);
   reap(pid_);
 }

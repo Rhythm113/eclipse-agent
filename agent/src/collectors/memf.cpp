@@ -9,6 +9,7 @@
 
 #include <dirent.h>
 #include <linux/audit.h>
+#include <arpa/inet.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <pwd.h>
@@ -30,6 +31,7 @@
 #include "core/fsutil.hpp"
 #include "core/load.hpp"
 #include "core/log.hpp"
+#include "core/privops.hpp"
 #include "memf/bundle.hpp"
 #include "memf/deadman.hpp"
 #include "memf/procfs.hpp"
@@ -67,12 +69,9 @@ std::vector<std::uint64_t> calls_of(std::initializer_list<int> nrs) {
   return out;
 }
 
-std::string read_link(const std::string& path) {
-  char buf[4096];
-  const ssize_t n = ::readlink(path.c_str(), buf, sizeof buf - 1);
-  if (n <= 0) return {};
-  return std::string(buf, static_cast<std::size_t>(n));
-}
+/* Another user's /proc links come from the broker in the collect
+   process (D314). */
+std::string read_link(const std::string& path) { return privops::readlink_path(path); }
 
 std::string proc_file(const std::string& root, std::uint32_t pid, const char* name) {
   return root + "/" + std::to_string(pid) + "/" + name;
@@ -133,6 +132,28 @@ using Addrs = std::map<std::string, std::vector<std::array<std::uint8_t, 16>>>;
 Addrs resolve_hosts(std::set<std::string> hosts) {
   Addrs out;
   for (const auto& host : hosts) {
+    if (privops::Broker* b = privops::broker()) {
+      /* The collect process has no network: the broker resolves (D314). */
+      std::string err;
+      auto& v = out[host];
+      for (const auto& text : b->resolve(host, err)) {
+        if (v.size() >= 16) break;
+        std::array<std::uint8_t, 16> a{};
+        in_addr v4{};
+        in6_addr v6{};
+        if (::inet_pton(AF_INET, text.c_str(), &v4) == 1) {
+          a[10] = a[11] = 0xff;
+          std::memcpy(a.data() + 12, &v4, 4);
+        } else if (::inet_pton(AF_INET6, text.c_str(), &v6) == 1) {
+          std::memcpy(a.data(), &v6, 16);
+        } else {
+          continue;
+        }
+        v.push_back(a);
+      }
+      if (v.empty()) out.erase(host);
+      continue;
+    }
     struct addrinfo hints {};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
@@ -365,7 +386,7 @@ void MemfCollector::freeze_record(int pid, std::uint64_t start, std::int64_t wal
      the child stops and stays stopped after the child resumes. Its entry
      lets a crash, or unledger_child, resume it. */
   const int pp = memf::parent_pid(proc_root_, pid);
-  if (pp <= 1 || pp == ::getpid()) return;
+  if (pp <= 1 || privops::is_agent_pid(pp)) return;
   const std::uint64_t ps = memf::proc_start(proc_root_, pp);
   if (ps) ledger_.add({pp, ps, wall_ms, pid, start, until});
 }
@@ -493,7 +514,9 @@ void MemfCollector::refresh_socket_exempt(std::int64_t wall_ms) {
 
 void MemfCollector::refresh_protected(std::int64_t wall_ms) {
   protect_at_ = wall_ms;
-  std::set<std::uint32_t> want{1, static_cast<std::uint32_t>(::getpid())};
+  /* pid 1 and every agent process (D314). */
+  std::set<std::uint32_t> want{1};
+  for (int ap : privops::agent_pids()) want.insert(static_cast<std::uint32_t>(ap));
   std::vector<std::pair<std::uint64_t, std::uint32_t>> kt;
   {
     /* D228 / PLAN 14.19 stage 2: the auth-chain programs are protected by
@@ -519,7 +542,11 @@ void MemfCollector::refresh_protected(std::int64_t wall_ms) {
         if (kt.size() < L::kMaxProtected &&
             (kill_threaded_names_.count(comm) || (!exe.empty() && kill_threaded_names_.count(exe)))) {
           struct stat st {};
-          if (::stat(proc_file(proc_root_, pid, "exe").c_str(), &st) == 0) kt.emplace_back(st.st_ino, kdev(st.st_dev));
+          const int efd = privops::proc_open(proc_root_, pid, "exe");
+          if (efd >= 0) {
+            if (::fstat(efd, &st) == 0) kt.emplace_back(st.st_ino, kdev(st.st_dev));
+            ::close(efd);
+          }
         }
       }
       ::closedir(d);
@@ -889,7 +916,7 @@ void MemfCollector::handle_hit(memf::Hit h, char tier, std::int64_t wall_ms, Sin
     net_hit(h, tier, wall_ms, sink);
     return;
   }
-  if (h.pid == 0 || h.pid == static_cast<std::uint32_t>(::getpid())) return;
+  if (h.pid == 0 || privops::is_agent_pid(static_cast<int>(h.pid))) return;
   ++counts_.hits;
   if (net) count_net(h);
   const std::int64_t mono = mono_now_ms();
@@ -897,7 +924,8 @@ void MemfCollector::handle_hit(memf::Hit h, char tier, std::int64_t wall_ms, Sin
 
   /* What the kernel could not decide. */
   if (h.flags & (MF_F_UNCHECKED | MF_F_BUSY)) {
-    if (auto t = fs::read_file(proc_file(proc_root_, h.pid, "maps"), 8u << 20)) memf::check_origins(h, memf::parse_maps(*t));
+    if (auto t = privops::proc_read(proc_root_, static_cast<int>(h.pid), "maps", 8u << 20))
+      memf::check_origins(h, memf::parse_maps(*t));
   }
   if (h.flags & MF_F_S5_CAND) {
     bool temp = false;

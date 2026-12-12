@@ -8,6 +8,7 @@
 
 #include "collectors/postgres.hpp"
 
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
@@ -19,6 +20,7 @@
 
 #include "core/load.hpp"
 #include "core/log.hpp"
+#include "core/privops.hpp"
 
 namespace eclipse::collectors::postgres {
 
@@ -337,6 +339,16 @@ bool Client::connect(const PgOptions& o, const std::string& database, const std:
   close();
   version_.clear();
   version_num_ = 0;
+  if (privops::Broker* b = privops::broker()) {
+    /* D311: the broker logs in; the password never reaches collect. */
+    nlohmann::json facts;
+    const int fd = b->db_connect("postgresql", database, replication, facts, err);
+    if (fd < 0) return false;
+    conn_.adopt(fd);
+    version_ = printable(facts.value("version", std::string()), 64);
+    version_num_ = facts.value("version_num", 0);
+    return true;
+  }
   if (!conn_.open(o.socket, o.host, o.port != 0 ? o.port : 5432, deadline, err)) return false;
   std::string body;
   put_be(body, 196608, 4);
@@ -939,7 +951,8 @@ bool PostgresCollector::ensure_slot(std::int64_t now, std::int64_t wall, Sink& s
 bool PostgresCollector::start(std::int64_t now, std::int64_t wall, Sink& sink) {
   std::string err;
   password_.clear();
-  if (!opt_.password_file.empty() && !db::read_password(opt_.password_file, password_, err)) {
+  /* In the collect process the broker reads the file and logs in (D311). */
+  if (!privops::broker() && !opt_.password_file.empty() && !db::read_password(opt_.password_file, password_, err)) {
     stop("password file: " + err, now);
     return false;
   }
@@ -1553,6 +1566,23 @@ int cleanup(const PgOptions& o, bool all, StateStore* state, std::vector<std::st
   }
   if (!password.empty()) OPENSSL_cleanse(password.data(), password.size());
   return failed;
+}
+
+/* The broker's side of db_connect (D311): log in as the collector would
+   and hand over the socket, idle after ReadyForQuery. */
+int broker_login(const PgOptions& o, const std::string& database, bool replication, nlohmann::json& facts,
+                 std::string& err) {
+  std::string password;
+  if (!o.password_file.empty() && !db::read_password(o.password_file, password, err)) {
+    err = "password file: " + err;
+    return -1;
+  }
+  Client c;
+  const bool ok = c.connect(o, database, password, replication, mono_now_ms() + 10000, err);
+  if (!password.empty()) OPENSSL_cleanse(password.data(), password.size());
+  if (!ok) return -1;
+  facts = {{"version", c.server_version()}, {"version_num", c.server_version_num()}};
+  return c.conn().release();
 }
 
 }

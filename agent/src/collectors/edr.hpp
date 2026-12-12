@@ -114,7 +114,8 @@ class EdrCollector : public Collector {
   const Proc* proc(std::uint32_t pid, std::int64_t wall_ms);
   std::string exec_path(const edr::Record& r) const;
   std::string user(std::uint32_t uid);
-  std::string sha256_file(const std::string& path);
+  /* pid: whose exe to hash when the path is out of reach (D314). */
+  std::string sha256_file(const std::string& path, std::uint32_t pid = 0);
   nlohmann::json tree(std::uint32_t pid, std::int64_t wall_ms);
   void observe(const edr::Item& item, const nlohmann::json& extra, std::uint32_t pid, std::uint32_t uid,
                const std::string& sample, std::int64_t wall_ms, Sink& sink, std::uint64_t count = 1);

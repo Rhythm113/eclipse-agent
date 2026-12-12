@@ -25,6 +25,7 @@
 #include "core/fsutil.hpp"
 #include "core/http.hpp"
 #include "core/log.hpp"
+#include "core/privops.hpp"
 
 namespace eclipse::collectors {
 
@@ -382,8 +383,10 @@ json WebStatusCollector::php_sessions(std::int64_t wall_ms, Sink& sink) {
       continue;
     }
     const std::string dir = host_root_ + t.path;
-    DIR* d = ::opendir(dir.c_str());
-    if (!d) {
+    /* Debian's 1733 and RHEL's 0770 folders are listed by the broker in
+       the collect process (D314). */
+    std::vector<privops::DirEntry> ents;
+    if (!privops::list_dir(dir, ents)) {
       const std::string err = std::string("cannot open: ") + std::strerror(errno);
       if (first_error.empty()) first_error = err;
       tj["ok"] = false;
@@ -395,12 +398,12 @@ json WebStatusCollector::php_sessions(std::int64_t wall_ms, Sink& sink) {
     lifetime_max = std::max(lifetime_max, lifetime);
     const std::int64_t cutoff = wall_ms - static_cast<std::int64_t>(lifetime) * 1000;
     std::uint64_t here = 0;
-    while (auto* ent = ::readdir(d)) {
-      std::string_view n = ent->d_name;
+    for (const auto& ent : ents) {
+      std::string_view n = ent.name;
       if (!starts_with(n, "sess_")) continue;
-      struct stat st {};
+      const struct stat& st = ent.st;
       const auto path = fs::join(dir, n);
-      if (::lstat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+      if (!ent.stat_ok || !S_ISREG(st.st_mode)) continue;
       const auto m = static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1000 + st.st_mtim.tv_nsec / 1000000;
       if (m < cutoff) continue;
       ++here;
@@ -419,7 +422,6 @@ json WebStatusCollector::php_sessions(std::int64_t wall_ms, Sink& sink) {
       f.mtime = m;
       found.push_back(std::move(f));
     }
-    ::closedir(d);
     active += here;
     tj["ok"] = true;
     tj["active"] = here;
@@ -672,7 +674,9 @@ json WebStatusCollector::tomcat(std::int64_t wall_ms, Sink& sink) {
   /* Same rules as the database passwords: a regular file, no symlink,
      mode 0600 or tighter, first line only. */
   std::string password, perr;
-  if (!db::read_password(cfg_.manager_password_file, password, perr) || password.empty()) {
+  /* In the collect process the broker reads the file and writes the
+     authenticated request itself (D314); the password never gets here. */
+  if (!privops::broker() && (!db::read_password(cfg_.manager_password_file, password, perr) || password.empty())) {
     out["ok"] = false;
     out["error"] = perr.empty() ? std::string("manager_password_file is empty") : perr;
     return out;
@@ -779,7 +783,7 @@ json WebStatusCollector::scan_webroot(std::int64_t wall_ms, Sink& sink) {
   const auto t0 = mono_now_ms();
   json out = {{"root", root}, {"scanned_at", wall_ms}};
   struct stat rst {};
-  if (::stat(root.c_str(), &rst) != 0 || !S_ISDIR(rst.st_mode)) {
+  if (!privops::stat_path(root, rst) || !S_ISDIR(rst.st_mode)) {
     out["ok"] = false;
     out["error"] = "not a directory";
     return out;
@@ -798,18 +802,18 @@ json WebStatusCollector::scan_webroot(std::int64_t wall_ms, Sink& sink) {
   while (!stack.empty() && !truncated) {
     auto [dir, depth] = stack.back();
     stack.pop_back();
-    DIR* d = ::opendir(dir.c_str());
-    if (!d) continue;
-    while (auto* ent = ::readdir(d)) {
-      std::string_view n = ent->d_name;
-      if (n == "." || n == "..") continue;
+    /* A 0750 tree is listed by the broker in the collect process (D314). */
+    std::vector<privops::DirEntry> ents;
+    if (!privops::list_dir(dir, ents)) continue;
+    for (const auto& ent : ents) {
+      std::string_view n = ent.name;
       if (++entries > static_cast<std::uint64_t>(cfg_.max_files)) {
         truncated = true;
         break;
       }
       auto path = fs::join(dir, n);
-      struct stat st {};
-      if (::lstat(path.c_str(), &st) != 0) continue;
+      if (!ent.stat_ok) continue;
+      const struct stat& st = ent.st;
       if (S_ISDIR(st.st_mode)) {
         if (depth + 1 < kMaxDepth) stack.emplace_back(std::move(path), depth + 1);
         continue;
@@ -825,7 +829,6 @@ json WebStatusCollector::scan_webroot(std::int64_t wall_ms, Sink& sink) {
       f.mode = st.st_mode;
       found.emplace(std::move(path), std::move(f));
     }
-    ::closedir(d);
   }
 
   out["ok"] = true;

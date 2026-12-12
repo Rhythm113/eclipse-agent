@@ -155,7 +155,9 @@ constexpr OpName kOps[] = {{"hello", BpfOp::Hello},
                            {"mf_status", BpfOp::MfStatus},
                            {"mf_check_links", BpfOp::MfCheckLinks},
                            {"mf_shutdown", BpfOp::MfShutdown},
-                           {"stop", BpfOp::Stop}};
+                           {"stop", BpfOp::Stop},
+                           {"peer", BpfOp::Peer},
+                           {"mf_fds", BpfOp::MfFds}};
 
 /* Loading parses the kernel BTF (several MB) and frees it again; glibc
    keeps the freed heap unless asked to give it back (PLAN 14.23.2,
@@ -239,6 +241,14 @@ class BpfServer {
         mf_.reset();
         return {{"ok", true}};
       case BpfOp::Stop:
+      case BpfOp::Peer:
+        return {{"ok", true}};
+      case BpfOp::MfFds:
+        if (!mf_) return not_open("memf");
+        if (mf_->frozen_fd() < 0 || mf_->lease_fd() < 0) {
+          return {{"ok", false}, {"reason", "the memory forensics probe is missing a map"}};
+        }
+        fds = {mf_->frozen_fd(), mf_->lease_fd()};
         return {{"ok", true}};
     }
     return {{"ok", false}, {"error", "unknown request"}};
@@ -268,7 +278,9 @@ class BpfServer {
     if (mf_->ring_fd() < 0 || mf_->frozen_fd() < 0 || mf_->lease_fd() < 0) {
       return {{"ok", false}, {"reason", "the memory forensics probe is missing a map"}};
     }
-    fds = {mf_->ring_fd(), mf_->frozen_fd(), mf_->lease_fd()};
+    /* Only the ring buffer: mf_frozen and the lease go to the broker's
+       watchdog (mf_fds), so collect cannot clear them (D267, D313). */
+    fds = {mf_->ring_fd()};
     return {{"ok", true}, {"ring_size", mf_->ring_size()}, {"info", info_to_json(mf_->info())}};
   }
 
@@ -383,10 +395,16 @@ bool parse_bpf_request(std::string_view msg, BpfRequest& out, std::string& err) 
     case BpfOp::MfCheckLinks:
     case BpfOp::MfShutdown:
     case BpfOp::Stop:
+    case BpfOp::Peer:
+    case BpfOp::MfFds:
       return true;
   }
   err = "unknown request";
   return false;
+}
+
+bool bpf_control_op(BpfOp op) {
+  return op == BpfOp::Hello || op == BpfOp::Peer || op == BpfOp::MfFds || op == BpfOp::MfShutdown || op == BpfOp::Stop;
 }
 
 bool send_packet(int fd, std::string_view msg, const std::vector<int>& fds) {
@@ -529,31 +547,68 @@ int bpf_main(const std::string& dir, const std::string& caps_hex, bool pins, con
     return 3;
   }
   BpfServer server;
-  while (!stop.load()) {
-    const int r = recv_packet(kChildFd, msg, in_fds, 1000, err);
-    if (r == 0) break;
-    if (r < 0) {
-      if (err == "timeout") continue;
-      log::warn("bpf: ", err);
+  /* D313: fd 3 is the broker's channel (hello, peer, mf_fds, mf_shutdown,
+     stop); the collect process's channel arrives with "peer", and every
+     map request comes only on it. */
+  int peer = -1;
+  bool done = false;
+  while (!stop.load() && !done) {
+    pollfd pfds[2] = {{kChildFd, POLLIN, 0}, {peer, POLLIN, 0}};
+    const int pr = ::poll(pfds, peer >= 0 ? 2 : 1, 1000);
+    if (pr < 0 && errno != EINTR) {
+      log::warn("bpf: poll: ", std::strerror(errno));
       break;
     }
-    for (int f : in_fds) ::close(f);
-    std::vector<int> out_fds;
-    json resp;
-    bool done = false;
-    if (!parse_bpf_request(msg, req, err)) {
-      resp = {{"ok", false}, {"error", err}};
-    } else {
-      resp = server.handle(req, out_fds);
-      done = req.op == BpfOp::Stop;
+    if (pr <= 0) continue;
+    for (int which = 0; which < 2 && !done; ++which) {
+      const int fd = which == 0 ? kChildFd : peer;
+      if (fd < 0 || (pfds[which].revents & (POLLIN | POLLHUP | POLLERR)) == 0) continue;
+      const int r = recv_packet(fd, msg, in_fds, 0, err);
+      if (r <= 0) {
+        if (r < 0 && err == "timeout") continue;
+        if (which == 0) {
+          if (r < 0) log::warn("bpf: ", err);
+          done = true;
+        } else {
+          /* collect went away; the broker sends the next one's end. */
+          ::close(peer);
+          peer = -1;
+        }
+        continue;
+      }
+      std::vector<int> out_fds;
+      json resp;
+      if (!parse_bpf_request(msg, req, err)) {
+        resp = {{"ok", false}, {"error", err}};
+      } else if (bpf_control_op(req.op) != (which == 0)) {
+        resp = {{"ok", false}, {"error", which == 0 ? "a request for collect's channel" : "a request for the broker's channel"}};
+      } else if (req.op == BpfOp::Peer) {
+        if (in_fds.size() == 1) {
+          if (peer >= 0) ::close(peer);
+          peer = in_fds[0];
+          in_fds.clear();
+          resp = {{"ok", true}};
+        } else {
+          resp = {{"ok", false}, {"error", "peer needs one fd"}};
+        }
+      } else {
+        resp = server.handle(req, out_fds);
+        done = req.op == BpfOp::Stop;
+      }
+      for (int f : in_fds) ::close(f);
+      const std::string text = resp.dump(-1, ' ', false, json::error_handler_t::replace);
+      if (!send_packet(fd, text, out_fds)) {
+        if (which == 0) {
+          log::warn("bpf: cannot answer the broker");
+          done = true;
+        } else {
+          ::close(peer);
+          peer = -1;
+        }
+      }
     }
-    const std::string text = resp.dump(-1, ' ', false, json::error_handler_t::replace);
-    if (!send_packet(kChildFd, text, out_fds)) {
-      log::warn("bpf: cannot answer the broker");
-      break;
-    }
-    if (done) break;
   }
+  if (peer >= 0) ::close(peer);
   return 0;
 }
 

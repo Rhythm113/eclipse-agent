@@ -47,7 +47,15 @@ struct RuleField {
 int exit_rule(int ctl_fd, bool remove, std::uint32_t arch, const std::vector<std::uint64_t>& syscalls,
               const std::vector<RuleField>& extra, const std::string& key);
 
-/* Control and multicast sockets. */
+/* D314: whether an exit rule is one of the collectors' own (the module,
+   command and memforensics keys, with their fixed syscalls and fields).
+   The broker sets no other rule for the collect process. */
+bool rule_allowed(std::uint32_t arch, const std::vector<std::uint64_t>& syscalls, const std::vector<RuleField>& extra,
+                  const std::string& key);
+
+/* Control and multicast sockets. In the collect process the multicast
+   socket comes bound from the broker, ctl is a placeholder, and
+   exit_rule goes to the broker (D314). */
 struct Sockets {
   int ctl = -1;   /* requests, SO_RCVTIMEO 2 s */
   int mcast = -1; /* records, non-blocking */

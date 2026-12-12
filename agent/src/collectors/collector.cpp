@@ -21,6 +21,7 @@
 
 #include "core/load.hpp"
 #include "core/log.hpp"
+#include "core/privops.hpp"
 #include "core/process.hpp"
 
 namespace eclipse::collectors {
@@ -430,7 +431,8 @@ bool parse_i64(std::string_view s, std::int64_t& out) {
 
 FileSlice read_slice(const std::string& path, std::uint64_t offset, std::size_t max) {
   FileSlice out;
-  int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+  /* A root-only log comes from the broker in the collect process. */
+  int fd = privops::open_read(path, O_NOFOLLOW | O_NONBLOCK);
   if (fd < 0) return out;
   struct stat st {};
   if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {

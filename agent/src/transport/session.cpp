@@ -46,6 +46,8 @@
 #include "collectors/web.hpp"
 #include "core/fsutil.hpp"
 #include "core/log.hpp"
+#include "core/privops.hpp"
+#include "core/process.hpp"
 #include "privsep/netproc.hpp"
 #include "transport/esc.hpp"
 #include "version.hpp"
@@ -57,7 +59,6 @@ namespace {
 using nlohmann::json;
 
 constexpr std::int64_t kDrainMs = 1000;
-constexpr std::int64_t kInventoryMinGapMs = 30000;
 constexpr std::size_t kChanReadChunk = std::size_t{32} * 1024;
 constexpr std::size_t kChanMaxBacklog = 4u << 20;
 constexpr std::size_t kConnHighWater = 1u << 20;
@@ -143,22 +144,27 @@ Intervals clamp_intervals(int heartbeat_sec, int metrics_sec, int inventory_sec)
   return out;
 }
 
-Session::Session(Config cfg, enroll::Identity id)
+Session::Session(Config cfg, enroll::Identity id, std::string conf_text)
     : cfg_(std::move(cfg)),
       id_(std::move(id)),
+      conf_text_(std::move(conf_text)),
       keys_(cfg_.state_dir + "/broker/keys.json"),
       ledger_(cfg_.state_dir + "/broker/ledger.json") {}
 
 Session::~Session() {
+  /* collect first (it ends memory forensics cleanly through bpf), then
+     bpf, then net. */
+  if (collect_) collect_->stop();
+  if (bpf_) bpf_->mf_shutdown();
+  collect_.reset();
+  bpf_.reset();
   stop_net();
-  if (guard_) guard_->stop();
   if (actions_) actions_->stop();
   close_all_channels("agent stopping");
   dying_.clear();
-  if (hub_) hub_->stop();
-  if (state_) state_->flush();
-  /* The remote probes still hold bpf_ until hub_ goes; new opens stop. */
-  privsep::install_bpf_host(nullptr);
+  std::lock_guard<std::mutex> lk(peer_mu_);
+  for (int f : peer_q_) ::close(f);
+  peer_q_.clear();
 }
 
 void Session::send(std::uint16_t channel, proto::Type type, const std::string& payload) {
@@ -172,57 +178,6 @@ void Session::send_private(privsep::Msg m, const std::string& payload) {
 }
 
 std::size_t Session::link_backlog() const { return net_queued_ + (net_ ? net_->queued() : 0); }
-
-void Session::send_inventory() {
-  json host = collector_.inventory();
-  host["mode"] = cfg_.mode;
-  /* sections() returns a copy; keep it alive for the whole loop. */
-  json sections = sink_.sections();
-  for (auto& [name, value] : sections.items()) host[name] = std::move(value);
-  /* The package list is large: send it once per connection and when it
-     changes. Other inventories carry only its digest and count. */
-  std::string pkg_digest;
-  if (host.contains("packages") && host["packages"].is_object()) {
-    auto& pk = host["packages"];
-    pkg_digest = pk.value("digest", std::string());
-    if (!pkg_digest.empty() && pkg_digest == pkg_digest_sent_) pk.erase("list");
-  }
-  host["emergency_ssh"] = emergency_info();
-  host["privsep"] = privsep_info();
-  json inv = {{"ts", wall_ms()}, {"host", std::move(host)}};
-  auto dump = [](const json& j) { return j.dump(-1, ' ', false, json::error_handler_t::replace); };
-  std::string payload = dump(inv);
-  if (payload.size() > proto::kMaxPayload && inv["host"].contains("packages")) {
-    log::warn("inventory is ", payload.size(), " bytes, sending it without the package list");
-    inv["host"]["packages"].erase("list");
-    payload = dump(inv);
-    pkg_digest.clear();
-  }
-  if (payload.size() > proto::kMaxPayload) {
-    log::warn("inventory is ", payload.size(), " bytes, sending the base host object only");
-    json base = collector_.inventory();
-    base["mode"] = cfg_.mode;
-    base["emergency_ssh"] = emergency_info();
-    base["privsep"] = privsep_info();
-    payload = json{{"ts", wall_ms()}, {"host", std::move(base)}}.dump();
-    pkg_digest.clear();
-  }
-  if (!pkg_digest.empty()) pkg_digest_sent_ = pkg_digest;
-  send(proto::kChanTelemetry, proto::Type::Inventory, payload);
-  inventory_dirty_ = false;
-  last_inventory_ = mono_ms();
-}
-
-void Session::enqueue_metrics(const std::vector<collectors::Sample>& samples) {
-  for (std::size_t i = 0; i < samples.size(); i += proto::kMaxSamplesPerFrame) {
-    std::size_t end = std::min(samples.size(), i + proto::kMaxSamplesPerFrame);
-    json arr = json::array();
-    for (std::size_t k = i; k < end; ++k) {
-      arr.push_back({{"ts", samples[k].ts}, {"name", samples[k].name}, {"value", samples[k].value}});
-    }
-    send_private(privsep::Msg::Batch, privsep::batch_payload(false, -1, end - i, arr.dump()));
-  }
-}
 
 void Session::enqueue_events(const std::vector<collectors::Event>& events) {
   /* At most kMaxEventsPerFrame events and about half the payload limit per
@@ -255,153 +210,75 @@ void Session::enqueue_events(const std::vector<collectors::Event>& events) {
   flush();
 }
 
-void Session::start_collectors() {
-  using collectors::Hub;
-  /* PLAN 14.23.2: as root, the eBPF probes run in the bpf process. Without
-     root (tests) they load here, and fail as they always did. */
+void Session::start_children() {
+  /* PLAN 14.23.2: as root, the eBPF probes run in the bpf process. */
   if (::geteuid() == 0) {
     bpf_ = std::make_unique<privsep::BpfHost>(cfg_.state_dir, cfg_.log_level);
     bpf_->on_restart = [this](const std::string& why) {
       sink_.event(agent_event("agent.privsep.restart", 6, {{"process", "bpf"}, {"reason", why}},
                               "privilege separation: the bpf process " + why + "; it is started again"));
     };
-    privsep::install_bpf_host(bpf_.get());
+    bpf_->poll();
   }
-  state_ = std::make_unique<StateStore>(cfg_.state_dir + "/collector-state.json");
-  hub_ = std::make_unique<Hub>(sink_);
-  const auto& c = cfg_.collectors;
-  if (c.disk.enabled) hub_->add(std::make_unique<collectors::DiskCollector>(c.disk), Hub::Lane::Fast);
-  if (c.kernel_modules.enabled) {
-    hub_->add(std::make_unique<collectors::ModulesCollector>(c.kernel_modules, state_.get()), Hub::Lane::Fast);
-  }
-  if (c.ssh.enabled) hub_->add(std::make_unique<collectors::SshCollector>(c.ssh, state_.get()), Hub::Lane::Fast);
-  if (c.network.enabled) hub_->add(std::make_unique<collectors::NetCollector>(c.network), Hub::Lane::Fast);
-  if (c.smart.enabled) hub_->add(std::make_unique<collectors::SmartCollector>(c.smart, state_.get()), Hub::Lane::Slow);
-  if (c.updates.enabled) {
-    hub_->add(std::make_unique<collectors::UpdatesCollector>(c.updates, state_.get()), Hub::Lane::Slow);
-  }
-  /* Phase 7: memory safety posture, crash detection, package inventory. */
-  if (c.memsec.enabled) hub_->add(std::make_unique<collectors::MemsecCollector>(c.memsec, state_.get()), Hub::Lane::Slow);
-  if (c.crashes.enabled) hub_->add(std::make_unique<collectors::CrashCollector>(c.crashes, state_.get()), Hub::Lane::Fast);
-  if (c.packages.enabled) hub_->add(std::make_unique<collectors::PackagesCollector>(c.packages), Hub::Lane::Slow);
-  /* Phase 11: local custom scripts, on their own thread so a slow script
-     never delays the other collectors. */
-  if (c.scripts.enabled) {
-    hub_->add(std::make_unique<collectors::scripts::ScriptsCollector>(c.scripts, state_.get()), Hub::Lane::Scripts);
-  }
-  /* Phase 14: EDR waits on the eBPF ring buffer on its own thread. The
-     control exists even when EDR is off so edr.set gets a clear answer. */
-  edr_ = std::make_shared<edr::Control>(cfg_.state_dir + "/edr.json");
-  edr_->load();
-  /* Phase 16: DNS query logging uses the EDR probes, so the collector is
-     always added; with EDR and DNS both off it loads nothing. dns.set is
-     kept in state_dir/dns.json, agent.conf collectors.dns.enabled is the
-     default until the server sets it. */
-  dns_ = std::make_shared<edr::DnsControl>(cfg_.state_dir + "/dns.json");
-  dns_->load(c.dns.enabled);
-  /* Phase 20: command monitoring shares the EDR thread; commands come
-     from the EDR probes, or from audit rules where they cannot run. */
-  cmd_control_ = std::make_shared<collectors::cmdmon::CommandControl>(cfg_.state_dir + "/commands.json");
-  cmd_control_->load(c.commands);
-  std::string boot;
-  if (auto b = fs::read_file("/proc/sys/kernel/random/boot_id", 128)) boot = *b;
-  boot.erase(std::remove(boot.begin(), boot.end(), '-'), boot.end());
-  auto names = std::make_shared<std::map<std::uint32_t, std::string>>();
-  auto user_fn = [names](std::uint32_t uid) {
-    if (auto it = names->find(uid); it != names->end()) return it->second;
-    std::string name = std::to_string(uid);
-    passwd pw{};
-    passwd* res = nullptr;
-    std::vector<char> buf(16384);
-    if (::getpwuid_r(uid, &pw, buf.data(), buf.size(), &res) == 0 && res && res->pw_name) {
-      name = collectors::printable(res->pw_name, 64);
+  /* PLAN 14.23.3: every collector runs in the collect process. */
+  privsep::CollectHost::Deps d;
+  d.cfg = cfg_;
+  d.conf_text = conf_text_;
+  d.log_level = cfg_.log_level;
+  d.bpf = bpf_.get();
+  d.sink = &sink_;
+  d.net_peer = [this](std::string& err) {
+    /* On collect's server thread: the socket goes to net on the broker's
+       loop (service_peers), which owns net's channel. */
+    if (!net_alive_.load()) {
+      err = "the net process is not running";
+      return -1;
     }
-    if (names->size() > 4096) names->clear();
-    names->emplace(uid, name);
-    return name;
+    int sv[2];
+    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) {
+      err = std::string("socketpair: ") + std::strerror(errno);
+      return -1;
+    }
+    std::lock_guard<std::mutex> lk(peer_mu_);
+    peer_q_.push_back(sv[1]);
+    return sv[0];
   };
-  auto alive_fn = [](std::uint32_t pid) { return ::access(("/proc/" + std::to_string(pid)).c_str(), F_OK) == 0; };
-  auto cmd_engine = std::make_shared<collectors::cmdmon::Engine>(boot, user_fn, alive_fn);
-  cmd_engine->configure(cmd_control_->get());
-  hub_->add(std::make_unique<collectors::EdrCollector>(c.edr, edr_, dns_, cmd_engine), Hub::Lane::Edr);
-  hub_->add(std::make_unique<collectors::cmdmon::CommandCollector>(cmd_control_, cmd_engine), Hub::Lane::Edr);
-  /* Phase 23: memory forensics on its own lane, so a collection never
-     waits behind the EDR ring buffer. */
-  {
-    auto memf = std::make_unique<collectors::MemfCollector>(cfg_.memforensics, cfg_.state_dir);
-    memf_control_ = std::make_shared<memf::Control>(cfg_.state_dir + "/memf-control.json");
-    memf_control_->load();
-    memf->set_control(memf_control_);
-    /* D174: the database redact_columns names are zeroed in stacks too. */
-    std::vector<std::string> redact = cfg_.databases.mysql.redact_columns;
-    redact.insert(redact.end(), cfg_.databases.postgresql.redact_columns.begin(),
-                  cfg_.databases.postgresql.redact_columns.end());
-    memf->set_redact_names(std::move(redact));
-    hub_->add(std::move(memf), Hub::Lane::Memf);
-  }
-  /* Phase 20: syslog forwarding. Always added so syslog.set can turn it
-     on; agent.conf collectors.syslog only gives the defaults. */
-  syslog_ = std::make_shared<collectors::SyslogControl>(cfg_.state_dir + "/syslog.json");
-  syslog_->load(c.syslog);
-  hub_->add(std::make_unique<collectors::SyslogCollector>(syslog_, c.syslog, c.crashes.enabled, state_.get()),
-            Hub::Lane::Fast);
-  if (cfg_.mode != "none") {
-    /* Log following is cheap and belongs with the other tails; status
-       pages can block for seconds, so they get their own thread. */
-    hub_->add(std::make_unique<collectors::WebLogCollector>(cfg_.mode, cfg_.web, state_.get()), Hub::Lane::Fast);
-    hub_->add(std::make_unique<collectors::WebStatusCollector>(cfg_.mode, cfg_.web, state_.get(), cfg_.state_dir),
-              Hub::Lane::Web);
-  }
-  const auto& d = cfg_.databases;
-  /* Phase 20: what the dashboard's Database page chose, kept in
-     state_dir so it survives restarts. */
-  db_control_ = std::make_shared<collectors::db::DbControl>(cfg_.state_dir + "/databases.json");
-  db_control_->load();
-  if (d.mysql.enabled) {
-    hub_->add(std::make_unique<collectors::mysql::MysqlCollector>(d.mysql, d, state_.get(), db_control_),
-              Hub::Lane::Db);
-  }
-  if (d.postgresql.enabled) {
-    auto shared = std::make_shared<collectors::postgres::Shared>();
-    for (const auto& db : d.postgresql.databases) {
-      hub_->add(std::make_unique<collectors::postgres::PostgresCollector>(d.postgresql, d, db, state_.get(), shared,
-                                                                          db_control_),
-                Hub::Lane::Db);
+  collect_ = std::make_unique<privsep::CollectHost>(std::move(d));
+  /* The enforcer's nft table goes once at start; collect runs no program
+     (D315). */
+  if (::geteuid() == 0) {
+    for (const char* nft : {"/usr/sbin/nft", "/sbin/nft"}) {
+      if (!fs::exists(nft)) continue;
+      (void)proc::run_input({nft, "-f", "-"}, "delete table inet eclipse_memf\n", 10000);
+      break;
     }
   }
-  hub_->start();
   actions::Options ao;
   ao.state_dir = cfg_.state_dir;
   ao.mode = cfg_.mode;
   ao.web = cfg_.web;
   actions_ = std::make_unique<actions::Runner>(std::move(ao), sink_);
   actions_->start();
-  if (!cfg_.state_dir.empty())
-    uploader_ = std::make_unique<transport::BundleUploader>(cfg_.state_dir + "/memforensics/bundles");
-  guard_ = std::make_unique<load::Guard>(cfg_.load, cfg_.memforensics, sink_, cfg_.state_dir);
-  guard_->start();
 }
 
-void Session::drain_collectors(std::int64_t now) {
-  /* While net is down the Sink keeps collecting within its own limits; a
-     pending agent's telemetry is dropped as before the split. */
+void Session::drain_broker(std::int64_t now) {
+  (void)now;
+  /* The broker's own events (actions, privsep, emergency SSH). While net
+     is down the Sink keeps them within its limits; a pending agent's are
+     dropped as before the split. */
   if (net_) {
     std::vector<collectors::Sample> samples;
     std::vector<collectors::Event> events;
     sink_.drain(samples, events);
-    if (net_phase_ != "pending") {
-      if (!samples.empty()) enqueue_metrics(samples);
-      if (!events.empty()) enqueue_events(events);
-    }
+    if (net_phase_ != "pending" && !events.empty()) enqueue_events(events);
   }
-  if (sink_.take_changed()) inventory_dirty_ = true;
   if (master_) {
     const auto mt = master_->mtime();
     if (mt != master_mtime_) {
       /* Changed on the host (eclipse-agent master set|clear), not by master.set. */
       master_mtime_ = mt;
-      inventory_dirty_ = true;
       send_hello_info();
+      send_broker_inv();
       const bool set = master_->is_set();
       sink_.event(ssh_event("ssh.emergency.master_changed", 6, {{"via", "host"}, {"set", set}},
                             set ? "emergency master password changed on the host"
@@ -417,18 +294,100 @@ void Session::drain_collectors(std::int64_t now) {
       if (link_active()) send(proto::kChanControl, proto::Type::CommandResult, r);
     }
   }
-  if (inventory_dirty_ && link_active() && now - last_inventory_ >= kInventoryMinGapMs) send_inventory();
-  if (state_) state_->flush_if_due(now);
   ledger_.flush();
 }
 
-/* One BUNDLE at a time, while the link keeps up and only after the
-   telemetry backlog is on its way: events first, bundles after. */
-void Session::pump_bundles(std::int64_t now) {
-  if (!uploader_ || !link_active()) return;
-  if (link_backlog() > (256u << 10)) return;
-  auto p = uploader_->next(now, load::level());
-  if (p) send(proto::kChanTelemetry, proto::Type::Bundle, *p);
+/* ---- the collect process (PLAN 14.23.3) ---- */
+
+void Session::service_collect(std::int64_t now) {
+  if (bpf_) bpf_->poll();
+  if (!collect_) return;
+  collect_->poll(now);
+  for (const auto& why : collect_->take_restarts()) {
+    sink_.event(agent_event("agent.privsep.restart", 6, {{"process", "collect"}, {"reason", why}},
+                            "privilege separation: the collect process " + why + "; it is started again"));
+    pids_sent_.clear();
+  }
+  for (auto& [cid, result] : collect_->take_results()) finish_command(cid, result);
+  /* A setter collect never answered (it died meanwhile). */
+  std::vector<std::string> late;
+  for (const auto& [cid, p] : pending_cmds_) {
+    if (now >= p.second) late.push_back(cid);
+  }
+  for (const auto& cid : late) finish_command(cid, json{{"ok", false}, {"error", "the collect process did not answer"}});
+}
+
+void Session::finish_command(const std::string& id, const json& result) {
+  auto it = pending_cmds_.find(id);
+  if (it == pending_cmds_.end()) return;
+  const bool signed_cmd = it->second.first;
+  pending_cmds_.erase(it);
+  const bool ok = result.is_object() && result.contains("ok") && result.at("ok").is_boolean() && result.at("ok").get<bool>();
+  json res = {{"id", id}, {"ok", ok}};
+  if (!ok) {
+    const std::string e = result.is_object() ? str_field(result, "error") : std::string();
+    res["error"] = collectors::printable(e.empty() ? std::string("failed") : e, 1000);
+  } else if (result.contains("data") && !result.at("data").is_null()) {
+    res["data"] = result.at("data");
+  }
+  std::string out = res.dump(-1, ' ', false, json::error_handler_t::replace);
+  if (out.size() > proto::kMaxPayload / 4) {
+    out = json{{"id", id}, {"ok", false}, {"error", "the answer from the collect process was too large"}}.dump();
+  }
+  if (signed_cmd) {
+    ledger_.record(id, out, 0, wall_sec());
+    ledger_.flush();
+  }
+  send(proto::kChanControl, proto::Type::CommandResult, out);
+  log::info("command (", collectors::printable(id, 64), "): ", ok ? std::string("ok") : str_field(res, "error"));
+}
+
+void Session::service_peers() {
+  std::vector<int> q;
+  {
+    std::lock_guard<std::mutex> lk(peer_mu_);
+    q.swap(peer_q_);
+  }
+  for (int fd : q) {
+    if (net_ && !net_->send_with_fd(privsep::Msg::Peer, "", fd, 2000)) {
+      log::warn("privsep: could not hand collect's channel to net");
+    }
+    ::close(fd);
+  }
+}
+
+void Session::send_broker_inv() {
+  if (!net_) return;
+  const json inv = {{"mode", cfg_.mode}, {"emergency_ssh", emergency_info()}, {"privsep", privsep_info()}};
+  const std::string text = inv.dump(-1, ' ', false, json::error_handler_t::replace);
+  if (text == broker_inv_sent_) return;
+  /* A change worth a new inventory: emergency SSH, a restart, a process
+     that came or went (not the link's own state). */
+  auto sig = [](const json& j) {
+    const json p = j.value("privsep", json::object());
+    json out = {{"e", j.value("emergency_ssh", json())},
+                {"net", p.value("net_running", false)},
+                {"net_restarts", p.value("net_restarts", json(0))}};
+    for (const char* k : {"bpf", "collect"}) {
+      const json x = p.value(k, json::object());
+      out[k] = json::array({x.value("running", false), x.value("restarts", json(0))});
+    }
+    return out.dump();
+  };
+  const json old = json::parse(broker_inv_sent_, nullptr, false);
+  const bool notable = !old.is_object() || sig(old) != sig(inv);
+  if (net_->send(privsep::Msg::BrokerInv, text)) broker_inv_sent_ = text;
+  if (notable && collect_) (void)collect_->send_event(json{{"ev", "inv_dirty"}});
+}
+
+void Session::update_pids() {
+  std::vector<int> pids{static_cast<int>(::getpid())};
+  if (net_pid_ > 0) pids.push_back(net_pid_);
+  if (bpf_ && bpf_->pid() > 0) pids.push_back(bpf_->pid());
+  if (collect_ && collect_->pid() > 0) pids.push_back(collect_->pid());
+  if (pids == pids_sent_) return;
+  privops::set_agent_pids(pids);
+  if (collect_ && collect_->send_event(json{{"ev", "pids"}, {"pids", pids}})) pids_sent_ = pids;
 }
 
 /* ---- the net process (PLAN 14.23 D276, D280, D281, D284) ---- */
@@ -543,6 +502,9 @@ void Session::start_net(std::int64_t now) {
   }
   net_pid_ = child->pid;
   net_ = std::make_unique<privsep::Channel>(child->fd);
+  net_alive_.store(true);
+  broker_inv_sent_.clear();
+  pids_sent_.clear();
   net_started_ = now;
   net_phase_ = "starting";
   net_queued_ = 0;
@@ -560,15 +522,12 @@ void Session::send_hello_info() {
   (void)net_->send(privsep::Msg::HelloInfo, j.dump());
 }
 
-void Session::link_lost() {
-  close_all_channels("link lost");
-  pkg_digest_sent_.clear();
-  if (uploader_) uploader_->reset();
-}
+void Session::link_lost() { close_all_channels("link lost"); }
 
 void Session::net_gone(const std::string& why, std::int64_t now) {
   if (link_active()) link_lost();
   net_.reset();
+  net_alive_.store(false);
   net_pid_ = -1;
   net_phase_ = "down";
   net_queued_ = 0;
@@ -665,12 +624,11 @@ void Session::on_server(const json& j, std::int64_t now) {
     }
   }
   if (str_field(j, "status") == "active") {
+    /* collect sends the inventory on the same news from net (D318). */
     net_phase_ = "active";
     net_gen_ = j.value("gen", net_gen_);
-    send_inventory();
-    next_inventory_ = now + iv_.inventory_ms;
-    next_sample_ = std::min(next_sample_, now + iv_.metrics_ms);
   }
+  (void)now;
   write_status();
 }
 
@@ -716,12 +674,6 @@ void Session::handle_net_frame(const proto::Frame& f, std::int64_t now) {
       }
       return;
     }
-    case proto::Type::BundleAck: {
-      if (!uploader_) return;
-      json j = json::parse(f.payload, nullptr, false);
-      uploader_->on_ack(j, now);
-      return;
-    }
     default:
       return;
   }
@@ -743,6 +695,7 @@ json Session::privsep_info() const {
   }
   if (!net_error_.empty()) j["error"] = net_error_;
   if (bpf_) j["bpf"] = bpf_->facts();
+  if (collect_) j["collect"] = collect_->facts();
   return j;
 }
 
@@ -794,40 +747,34 @@ int Session::run(const std::atomic<bool>& stop) {
   if (keys_.key().empty()) {
     log::info("privsep: no server command key yet; host actions and setters wait for a server that signs them");
   }
-  next_sample_ = mono_ms();
-  start_collectors();
+  start_children();
   start_emergency_ssh();
   start_net(mono_ms());
 
   while (!stop.load()) {
     std::int64_t now = mono_ms();
 
-    if (now >= next_sample_) {
-      auto samples = collector_.sample(wall_ms());
-      if (net_ && net_phase_ != "pending" && !samples.empty()) enqueue_metrics(samples);
-      next_sample_ = now + iv_.metrics_ms;
-    }
     if (now >= next_drain_) {
-      drain_collectors(now);
+      drain_broker(now);
       next_drain_ = now + kDrainMs;
     }
-    if (link_active() && now >= next_inventory_) {
-      send_inventory();
-      next_inventory_ = now + iv_.inventory_ms;
-    }
-    pump_bundles(now);
     check_net(now);
-    /* The status file follows the bpf process too (stage 2); written only
-       when something in it changed. */
+    service_collect(now);
+    service_peers();
+    /* The status file follows the bpf and collect processes too; written
+       only when something in it changed. The broker's inventory keys and
+       the agent's pids follow on the same beat. */
     if (now >= next_status_) {
       next_status_ = now + 5000;
       write_status();
+      update_pids();
+      send_broker_inv();
     }
     if (net_ && net_->want_write() && net_->flush() != privsep::Channel::Io::Ok) {
       ::kill(net_pid_, SIGKILL);
     }
 
-    std::int64_t wait = std::clamp<std::int64_t>(std::min(next_sample_, next_drain_) - now, 0, 1000);
+    std::int64_t wait = std::clamp<std::int64_t>(next_drain_ - now, 0, 250);
     if (!net_) wait = std::min<std::int64_t>(wait, std::max<std::int64_t>(0, net_next_start_ - now));
 
     std::vector<pollfd> pfds;
@@ -874,6 +821,7 @@ int Session::run(const std::atomic<bool>& stop) {
         /* Its exit is reaped by check_net; until then nothing goes to it. */
         if (link_active()) link_lost();
         net_.reset();
+        net_alive_.store(false);
         net_phase_ = "down";
       }
     }
@@ -893,10 +841,20 @@ int Session::run(const std::atomic<bool>& stop) {
   }
   close_all_channels("agent stopping");
   dying_.clear();
-  if (guard_) guard_->stop();
-  if (hub_) hub_->stop();
+  /* collect sends what it still holds and ends memory forensics cleanly,
+     then bpf goes, then net flushes and spools (D319). */
+  if (collect_) collect_->stop();
+  if (bpf_) {
+    bpf_->mf_shutdown();
+    bpf_->stop();
+  }
+  if (net_) {
+    std::vector<collectors::Sample> samples;
+    std::vector<collectors::Event> events;
+    sink_.drain(samples, events);
+    if (!events.empty() && net_phase_ != "pending") enqueue_events(events);
+  }
   stop_net();
-  if (state_) state_->flush();
   ledger_.flush();
   log::info("eclipse-agent stopped");
   return 0;
@@ -1103,51 +1061,15 @@ void Session::handle_command(const json& cmd) {
     error = actions_ ? "busy: too many host actions are waiting" : "host actions are unavailable";
   } else if (name == "master.set") {
     data = master_set(args, error);
-  } else if (name == "edr.set") {
-    if (!cfg_.collectors.edr.enabled || !edr_) {
-      error = "EDR is disabled in the agent configuration";
-    } else {
-      data = edr_->apply(args, error);
+  } else if (name == "edr.set" || name == "dns.set" || name == "cmd.set" || name == "syslog.set" ||
+             name == "memf.set" || name == "load.set" || name == "db.set" || name == "db.discover") {
+    /* PLAN 14.23.3 (D318): the collectors' settings live in collect. The
+       signature is checked above; collect applies them and answers. */
+    if (collect_ && collect_->send_command(id, name, args)) {
+      pending_cmds_[id] = {signed_cmd, mono_ms() + 60000};
+      return;
     }
-  } else if (name == "dns.set") {
-    if (!dns_) {
-      error = "DNS logging is unavailable";
-    } else {
-      data = dns_->apply(args, error);
-    }
-  } else if (name == "cmd.set") {
-    if (!cmd_control_) {
-      error = "command monitoring is unavailable";
-    } else {
-      data = cmd_control_->apply(args, error);
-    }
-  } else if (name == "syslog.set") {
-    if (!syslog_) {
-      error = "syslog forwarding is unavailable";
-    } else {
-      data = syslog_->apply(args, error);
-    }
-  } else if (name == "memf.set") {
-    if (!memf_control_) {
-      error = "memory forensics is unavailable";
-    } else {
-      data = memf_control_->apply(args, error);
-    }
-  } else if (name == "load.set") {
-    if (!guard_) {
-      error = "the load guard is not running";
-    } else {
-      data = guard_->apply(args, error);
-    }
-  } else if (name == "db.set" || name == "db.discover") {
-    const auto& d = cfg_.databases;
-    if (!db_control_ || (!d.mysql.enabled && !d.postgresql.enabled)) {
-      error = "database monitoring is off in the agent configuration";
-    } else if (name == "db.set") {
-      data = db_control_->apply(args, error);
-    } else {
-      data = db_control_->discover(args, error);
-    }
+    error = "the collect process is not running; try again shortly";
   } else {
     error = "unknown command";
   }
@@ -1227,8 +1149,8 @@ json Session::master_set(const json& args, std::string& error) {
                         initial ? "emergency master password set for the first time"
                                 : "emergency master password rotated"));
   master_mtime_ = master_->mtime();
-  inventory_dirty_ = true;
   send_hello_info();
+  send_broker_inv();
   return master_->info();
 }
 

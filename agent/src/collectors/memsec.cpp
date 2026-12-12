@@ -22,6 +22,7 @@
 
 #include "core/fsutil.hpp"
 #include "core/log.hpp"
+#include "core/privops.hpp"
 
 namespace eclipse::collectors {
 
@@ -58,13 +59,6 @@ std::vector<std::string> list_dir(const std::string& path) {
   ::closedir(d);
   std::sort(out.begin(), out.end());
   return out;
-}
-
-std::string read_link(const std::string& path) {
-  char buf[4096];
-  const ssize_t n = ::readlink(path.c_str(), buf, sizeof buf - 1);
-  if (n <= 0) return {};
-  return std::string(buf, static_cast<std::size_t>(n));
 }
 
 bool all_digits(std::string_view s) {
@@ -368,7 +362,10 @@ void MemsecCollector::scan_binaries(std::int64_t wall_ms, Sink& sink, json& sect
     if (!all_digits(name)) continue;
     const std::string dir = p("/proc/" + name);
     if (root_.empty() && std::to_string(self) == name) continue;
-    const int fd = ::open((dir + "/exe").c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
+    const int pid = std::stoi(name.size() > 9 ? std::string("0") : name);
+    /* Another user's exe and fd links come from the broker in the
+       collect process (D314). */
+    const int fd = privops::proc_open(p("/proc"), pid, "exe");
     if (fd < 0) continue; /* kernel threads, races, other namespaces */
     struct stat st {};
     if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
@@ -383,7 +380,7 @@ void MemsecCollector::scan_binaries(std::int64_t wall_ms, Sink& sink, json& sect
     auto& b = bins[key];
     if (b.path.empty()) {
       b.key = key;
-      b.path = read_link(dir + "/exe");
+      b.path = privops::proc_link(p("/proc"), pid, "exe");
       const std::string del = " (deleted)";
       if (b.path.size() > del.size() && b.path.compare(b.path.size() - del.size(), del.size(), del) == 0) {
         b.deleted = true;
@@ -406,15 +403,14 @@ void MemsecCollector::scan_binaries(std::int64_t wall_ms, Sink& sink, json& sect
         break;
       }
     }
-    if (!sockets.empty()) {
-      DIR* d = ::opendir((dir + "/fd").c_str());
-      if (d) {
+    std::vector<std::pair<int, std::string>> links;
+    if (!sockets.empty() && privops::proc_fd_links(p("/proc"), pid, links)) {
+      {
         std::size_t n = 0;
-        while (auto* e = ::readdir(d)) {
+        for (const auto& link : links) {
           if (++n > kMaxFdsPerProcess) break;
-          if (e->d_name[0] == '.') continue;
-          auto target = read_link(dir + "/fd/" + e->d_name);
-          if (target.compare(0, 8, "socket:[") != 0 || target.back() != ']') continue;
+          const std::string& target = link.second;
+          if (target.size() < 9 || target.compare(0, 8, "socket:[") != 0 || target.back() != ']') continue;
           std::uint64_t ino = 0;
           if (!parse_u64(std::string_view(target).substr(8, target.size() - 9), ino)) continue;
           auto s = sockets.find(ino);
@@ -422,7 +418,6 @@ void MemsecCollector::scan_binaries(std::int64_t wall_ms, Sink& sink, json& sect
           b.listen.insert(s->second.proto + "/" + std::to_string(s->second.port));
           if (!s->second.loopback) b.exposed = true;
         }
-        ::closedir(d);
       }
     }
   }

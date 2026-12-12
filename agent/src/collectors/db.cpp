@@ -37,6 +37,17 @@ void Conn::close() {
   fd_ = -1;
 }
 
+void Conn::adopt(int fd) {
+  close();
+  fd_ = fd;
+}
+
+int Conn::release() {
+  const int fd = fd_;
+  fd_ = -1;
+  return fd;
+}
+
 bool Conn::write_all(std::string_view data, std::int64_t deadline, std::string& err) {
   if (fd_ < 0) {
     err = "not connected";

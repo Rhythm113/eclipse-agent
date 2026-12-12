@@ -33,7 +33,32 @@ the same lane.
 | Memf | `memforensics` |
 | Scripts | `scripts` |
 
-The system metrics and the host inventory run on the session thread instead.
+The system metrics and the host inventory run on the collect process's own
+thread instead.
+
+### The collect process
+
+Every collector runs in one process, `eclipse-agent child collect`, as the
+user `eclipse-collect` with no capabilities, no-new-privs, a seccomp list
+without `execve`, `ptrace`, `connect` or `bind`, and Landlock that lets it
+write only its own folder, `<state_dir>/collect` (PLAN 14.23.3). It keeps
+the host's view of processes, mounts and sockets, so the collectors read
+`/proc`, `/sys` and netlink as before. What an ordinary user cannot do is
+asked of the root broker, which checks each request:
+
+| Need | Collectors | Through the broker |
+|---|---|---|
+| A root-only log, a web root, a PHP session folder, `/dev/kmsg` | ssh, syslog, web-log, web-status, crashes, memsec | `file_open`, `file_list`, `file_stat`, only for paths on the allowlist built from `agent.conf` |
+| Another user's `/proc/PID/exe`, `cwd`, `fd`, `maps`, `mem`, `environ` | edr, commands, memsec, memforensics | `proc_link`, `proc_fds`, `proc_open` with the process's start time, rate limited |
+| An external program | ssh, crashes, syslog (journalctl), updates, packages (rpm), smart | `run_start` with an argv from a fixed table |
+| A custom script | scripts | the broker checks `scripts.d` and starts the script as before; collect reads its output |
+| Audit rules and the audit feed | kernel_modules, commands, memforensics (tier C) | the three rule sets only; a bound read socket |
+| A database login | mysql, postgresql | the broker reads the password file and logs in; collect gets the socket |
+| A status page | web-status | a connected socket; for Tomcat the broker writes the request with the password |
+| Stop or resume a process | memforensics | `signal` (SIGSTOP and SIGCONT only, not the agent's own processes) |
+
+When the broker's rate limit refuses a `/proc` lookup, an EDR `exec` event
+carries `proc_info: "limited"` and the path the kernel event had.
 
 ### Timing and failures
 
@@ -48,7 +73,8 @@ The system metrics and the host inventory run on the session thread instead.
 
 ### Sink limits and load shedding
 
-Every collector writes into one shared Sink that the session sends from.
+Every collector writes into one shared Sink that the collect process sends
+from, straight to the network process.
 
 - It holds at most 50000 samples and 10000 events. 2000 of the event slots are
   kept for events of severity 6 or more.
@@ -69,8 +95,9 @@ Every collector writes into one shared Sink that the session sends from.
 - A list holds at most 64 strings of up to 256 characters, unless a
   collector says otherwise.
 - Collectors that resume after a restart keep their place in
-  `<state_dir>/collector-state.json`. `state_dir` defaults to
-  `/var/lib/eclipse-agent`. Each collector below names the keys it uses.
+  `<state_dir>/collect/collector-state.json` (before PLAN 14.23.3:
+  `<state_dir>/collector-state.json`, copied over once). `state_dir` defaults
+  to `/var/lib/eclipse-agent`. Each collector below names the keys it uses.
 
 ## Summary
 

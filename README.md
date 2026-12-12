@@ -130,15 +130,19 @@ network sandbox and exits 0 only when all of them fail. Custom scripts run as
 the unprivileged `eclipse-script` user. The eBPF probes are loaded by another
 child, user `eclipse-bpf`, with only the eBPF capabilities (CAP_BPF,
 CAP_PERFMON and CAP_NET_ADMIN; CAP_SYS_ADMIN on kernels without CAP_BPF), no
-network and its own seccomp allowlist; the broker reads their ring buffers
-itself and resumes what they freeze.
+network and its own seccomp allowlist. Every collector runs in a third child,
+user `eclipse-collect`, with no capability, no network and no exec; it asks
+the broker for root-only logs, other users' `/proc` entries, the external
+programs of a fixed table, database logins and the memory forensics stop and
+resume, and the broker checks each request.
 
 ### Known limitations
 
-- **Privilege separation, second stage.** The network side and the eBPF
-  loader are separated so far. The collectors and the emergency SSH server
-  still run in the root broker; later stages move them into their own
-  unprivileged processes (PLAN 14.23). The eBPF loader holds CAP_BPF and
+- **Privilege separation, third stage.** The network side, the eBPF loader
+  and the collectors are separated so far. The emergency SSH server still
+  runs in the root broker; a later stage moves it into its own process
+  (PLAN 14.23). All collectors share one process, so a parser bug in one
+  reaches the others' data, but no root and no network. The eBPF loader holds CAP_BPF and
   CAP_PERFMON, which can read kernel memory, so it is as strong as root if it
   is taken over; it reads no events, which makes that hard. The agent needs a
   server that signs commands: an older server's host actions and setters are

@@ -14,6 +14,7 @@
 #include <sys/types.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -52,6 +53,13 @@ void cancel_all();
    Returns the pid, or -1 with err set. */
 pid_t spawn_detached(const std::vector<std::string>& argv, const std::string& out_path, std::string& err);
 
+/* Starts argv[0] (an absolute path) as run() does, in its own process
+   group, stdout on a pipe whose read end is returned in read_fd, and does
+   not wait. The broker's runs for the collect process (PLAN 14.23.3). */
+pid_t spawn_piped(const std::vector<std::string>& argv, int& read_fd, std::string& err);
+/* SIGKILL to the process group of pid and to pid. */
+void kill_tree(pid_t pid);
+
 /* Whether pid still runs. A child of this process is reaped when it has
    exited. Any other pid counts only while proc_root/PID/cmdline contains
    marker, so a reused pid is not taken for it. */
@@ -72,9 +80,10 @@ class Child {
   bool read_some(std::string& buf, std::size_t max);
 
  private:
-  Child(pid_t pid, int fd) : pid_(pid), fd_(fd) {}
+  Child(pid_t pid, int fd, std::uint64_t remote = 0) : pid_(pid), fd_(fd), remote_(remote) {}
   pid_t pid_;
   int fd_;
+  std::uint64_t remote_; /* the broker's handle in the collect process (D314) */
 };
 
 }

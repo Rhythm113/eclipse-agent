@@ -50,6 +50,18 @@
 
 namespace eclipse::collectors {
 
+/* journalctl's field list and --grep pattern: lines worth a look (upper
+   case letters keep --grep case sensitive). The broker's run table
+   matches them (D314). */
+inline constexpr const char* kCrashJournalFields =
+    "--output-fields=MESSAGE,SYSLOG_IDENTIFIER,_PID,_UID,_COMM,_EXE,_SYSTEMD_UNIT,_TRANSPORT,"
+    "COREDUMP_PID,COREDUMP_UID,COREDUMP_SIGNAL,COREDUMP_SIGNAL_NAME,COREDUMP_EXE,COREDUMP_COMM,COREDUMP_UNIT";
+inline constexpr const char* kCrashGrep =
+    "segfault at |general protection|traps: |stack smashing detected|buffer overflow detected|"
+    "free\\(\\)|malloc|realloc\\(\\)|munmap_chunk|corrupted |double free|tcache|Error in |"
+    "dumped core|called for pid|code=dumped|code=killed|KASAN|KFENCE|UBSAN|Oops|BUG|"
+    "stack-protector|detected buffer overflow|field-spanning write";
+
 /* What is known about the sender of a message. */
 struct CrashContext {
   std::int64_t ts = 0;

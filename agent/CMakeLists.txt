@@ -115,6 +115,7 @@ configure_file(src/embedded.hpp.in ${CMAKE_CURRENT_BINARY_DIR}/generated/embedde
 add_library(eclipse_agent_core STATIC
   src/core/log.cpp
   src/core/fsutil.cpp
+  src/core/privops.cpp
   src/core/config.cpp
   src/core/load.cpp
   src/transport/frame.cpp
@@ -137,6 +138,11 @@ add_library(eclipse_agent_core STATIC
   src/privsep/bpfwire.cpp
   src/privsep/bpfproc.cpp
   src/privsep/bpfhost.cpp
+  src/privsep/bpfclient.cpp
+  src/privsep/collectwire.cpp
+  src/privsep/runtable.cpp
+  src/privsep/collecthost.cpp
+  src/privsep/collectproc.cpp
   src/edr/bpf_env.cpp
   src/transport/spool.cpp
   src/enroll/enroll.cpp
@@ -357,7 +363,7 @@ endif()
 set(ECLIPSE_FUZZ_TARGETS
   fuzz_frame fuzz_elf fuzz_config fuzz_http fuzz_crash fuzz_logs fuzz_procfs
   fuzz_web_status fuzz_smart fuzz_binlog fuzz_pgoutput fuzz_sql fuzz_payload fuzz_scripts
-  fuzz_dns fuzz_ws fuzz_memforensics fuzz_privsep fuzz_ringbuf fuzz_bpfreq)
+  fuzz_dns fuzz_ws fuzz_memforensics fuzz_privsep fuzz_ringbuf fuzz_bpfreq fuzz_collectreq fuzz_runargv)
 
 if(ECLIPSE_BUILD_FUZZ OR ECLIPSE_FUZZ_STANDALONE)
   if(ECLIPSE_BUILD_FUZZ AND NOT ECLIPSE_FUZZ_STANDALONE AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")

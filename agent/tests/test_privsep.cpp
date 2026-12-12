@@ -9,7 +9,10 @@
  */
 
 #include <sodium.h>
+#include <linux/audit.h>
+#include <signal.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cstdio>
@@ -25,6 +28,15 @@
 #include "privsep/bpfproc.hpp"
 #include "privsep/bpfwire.hpp"
 #include "privsep/channel.hpp"
+#include "privsep/collecthost.hpp"
+#include "privsep/collectproc.hpp"
+#include "privsep/collectwire.hpp"
+#include "privsep/runtable.hpp"
+#include "collectors/audit.hpp"
+#include "collectors/crash.hpp"
+#include "collectors/packages.hpp"
+#include "collectors/ssh.hpp"
+#include "collectors/syslog.hpp"
 #include "privsep/envelope.hpp"
 #include "privsep/netproc.hpp"
 #include "privsep/ringbuf.hpp"
@@ -232,7 +244,16 @@ TEST_CASE("privsep: batch payloads") {
 TEST_CASE("privsep: each side forwards only its own frame types") {
   using proto::Type;
   auto t = [](Type x) { return static_cast<std::uint8_t>(x); };
-  CHECK(forward_to_server_ok(proto::kChanTelemetry, t(Type::Inventory)));
+  /* PLAN 14.23.3 (D318): the inventory and bundles come from collect,
+     bundle acks go to it; the broker has neither. */
+  CHECK(!forward_to_server_ok(proto::kChanTelemetry, t(Type::Inventory)));
+  CHECK(!forward_to_server_ok(proto::kChanTelemetry, t(Type::Bundle)));
+  CHECK(from_collect_ok(proto::kChanTelemetry, t(Type::Inventory)));
+  CHECK(from_collect_ok(proto::kChanTelemetry, t(Type::Bundle)));
+  CHECK(!from_collect_ok(proto::kChanControl, t(Type::CommandResult)));
+  CHECK(!from_collect_ok(proto::kChanTelemetry, t(Type::Events)));
+  CHECK(to_collect_ok(proto::kChanTelemetry, t(Type::BundleAck)));
+  CHECK(!to_collect_ok(proto::kChanControl, t(Type::Command)));
   CHECK(forward_to_server_ok(proto::kChanControl, t(Type::CommandResult)));
   CHECK(forward_to_server_ok(5, t(Type::ChanData)));
   CHECK(!forward_to_server_ok(proto::kChanTelemetry, t(Type::ChanData)));
@@ -240,7 +261,7 @@ TEST_CASE("privsep: each side forwards only its own frame types") {
   CHECK(!forward_to_server_ok(proto::kChanControl, t(Type::Forget)));
   CHECK(!forward_to_server_ok(proto::kChanTelemetry, t(Type::Events)));
   CHECK(forward_to_broker_ok(proto::kChanControl, t(Type::Command)));
-  CHECK(forward_to_broker_ok(proto::kChanTelemetry, t(Type::BundleAck)));
+  CHECK(!forward_to_broker_ok(proto::kChanTelemetry, t(Type::BundleAck)));
   CHECK(!forward_to_broker_ok(proto::kChanTelemetry, t(Type::Command)));
   CHECK(!forward_to_broker_ok(proto::kChanControl, t(Type::HelloAck)));
   CHECK(!forward_to_broker_ok(proto::kChanControl, 0x80));
@@ -464,4 +485,170 @@ TEST_CASE("privsep: capability names") {
   CHECK_EQ(cap_names(cap_bit(kCapBpf) | cap_bit(kCapPerfmon) | cap_bit(kCapNetAdmin)),
            std::string("cap_bpf,cap_perfmon,cap_net_admin"));
   CHECK_EQ(cap_names(cap_bit(kCapSysAdmin) | cap_bit(3)), std::string("cap_sys_admin,cap_3"));
+}
+
+/* ---- PLAN 14.23.3: the collect process ---- */
+
+TEST_CASE("privsep: the collect request checker takes only the list (D314)") {
+  CollectRequest r;
+  std::string err;
+  CHECK(parse_collect_request(R"({"id":1,"op":"file_open","args":{"path":"/var/log/auth.log"}})", r, err));
+  CHECK(r.op == CollectOp::FileOpen);
+  CHECK(parse_collect_request(R"({"id":2,"op":"signal","args":{"pid":4321,"start":99,"sig":19}})", r, err));
+  CHECK(parse_collect_request(R"({"id":3,"op":"proc_open","args":{"pid":4321,"start":99,"what":"maps"}})", r, err));
+  CHECK(parse_collect_request(R"({"id":4,"op":"command_result","args":{"cid":"c","result":{"ok":true}}})", r, err));
+  /* Refused: no id, unknown op, a path with "..", a relative path, pid 0,
+     a signal to pid 1, SIGKILL, a long argv, a script name with a slash, a bad host. */
+  CHECK(!parse_collect_request(R"({"op":"file_open","args":{"path":"/var/log/auth.log"}})", r, err));
+  CHECK(!parse_collect_request(R"({"id":5,"op":"mf_raw_map_update","args":{}})", r, err));
+  CHECK(!parse_collect_request(R"({"id":6,"op":"file_open","args":{"path":"/var/log/../../etc/shadow"}})", r, err));
+  CHECK(!parse_collect_request(R"({"id":7,"op":"file_open","args":{"path":"var/log/x"}})", r, err));
+  CHECK(!parse_collect_request(R"({"id":8,"op":"file_open","args":{"path":"/var/log//x"}})", r, err));
+  CHECK(parse_collect_request(R"({"id":9,"op":"proc_link","args":{"pid":1,"start":9,"what":"exe"}})", r, err));
+  CHECK(!parse_collect_request(R"({"id":9,"op":"signal","args":{"pid":1,"start":9,"sig":19}})", r, err));
+  CHECK(!parse_collect_request(R"({"id":9,"op":"proc_open","args":{"pid":0,"start":9,"what":"mem"}})", r, err));
+  CHECK(!parse_collect_request(R"({"id":10,"op":"proc_open","args":{"pid":9,"start":9,"what":"root"}})", r, err));
+  CHECK(!parse_collect_request(R"({"id":11,"op":"signal","args":{"pid":4321,"start":99,"sig":9}})", r, err));
+  CHECK(!parse_collect_request(R"({"id":12,"op":"run_start","args":{"argv":["a","b","c","d","e","f","g","h","i","j","k","l","m","n","o","p","q"]}})", r, err));
+  CHECK(!parse_collect_request(R"({"id":13,"op":"script_run","args":{"name":"../x"}})", r, err));
+  CHECK(!parse_collect_request(R"({"id":14,"op":"resolve","args":{"host":"a;b"}})", r, err));
+  CHECK(!parse_collect_request(R"({"id":15,"op":"status_connect","args":{"kind":"tcp","host":"127.0.0.1","port":80}})", r, err));
+  CHECK(!parse_collect_request(R"({"id":16,"op":"db_connect","args":{"engine":"oracle","database":"x","replication":false}})", r, err));
+  CHECK(plain_path("/"));
+  CHECK(plain_path("/run/php/php8.3-fpm.sock"));
+  CHECK(!plain_path("/a/./b"));
+  CHECK(!plain_path("/a/"));
+  CHECK(host_name("api.example.com"));
+  CHECK(!host_name("-x"));
+  CHECK(!host_name("a..b"));
+}
+
+TEST_CASE("privsep: the run table takes the collectors' programs only (D314)") {
+  std::string why;
+  using V = std::vector<std::string>;
+  CHECK(run_allowed(V{"/usr/bin/journalctl", "--version"}, why));
+  CHECK(run_allowed(V{"/usr/bin/journalctl", "-f", "-q", "-o", "json", "--no-pager", collectors::kSshJournalFields,
+                      "--lines=0", "SYSLOG_IDENTIFIER=sshd", "SYSLOG_IDENTIFIER=sshd-session"},
+                    why));
+  CHECK(run_allowed(V{"/usr/bin/journalctl", "-f", "-q", "-o", "json", "--no-pager", collectors::kCrashJournalFields,
+                      "--after-cursor=s=ab12;i=3f", std::string("--grep=") + collectors::kCrashGrep},
+                    why));
+  CHECK(run_allowed(V{"/usr/bin/journalctl", "-f", "-q", "-o", "json", "--no-pager", collectors::kSyslogJournalFields,
+                      "--priority=4", "--lines=0"},
+                    why));
+  CHECK(run_allowed(V{"/usr/bin/apt-get", "-s", "-q", "-o", "Debug::NoLocking=1", "-o", "Dir::Cache::pkgcache=", "-o",
+                      "Dir::Cache::srcpkgcache=", "dist-upgrade"},
+                    why));
+  CHECK(run_allowed(V{"/usr/bin/rpm", "-qa", "--qf", collectors::kRpmQueryFormat}, why));
+  CHECK(run_allowed(V{"/usr/sbin/smartctl", "-j", "-a", "-n", "standby", "-d", "sat", "/dev/sda"}, why));
+  CHECK(run_allowed(V{"/usr/sbin/smartctl", "--scan", "-j"}, why));
+  /* Refused: another program, a shell, a changed argument, a cursor with
+     a metacharacter, a device outside /dev, a journal without -f. */
+  CHECK(!run_allowed(V{"/bin/sh", "-c", "id"}, why));
+  CHECK(!run_allowed(V{"/usr/bin/apt-get", "install", "nmap"}, why));
+  CHECK(!run_allowed(V{"/usr/bin/journalctl", "-f", "-q", "-o", "json", "--no-pager", collectors::kSshJournalFields,
+                       "--after-cursor=x$(id)", "SYSLOG_IDENTIFIER=sshd", "SYSLOG_IDENTIFIER=sshd-session"},
+                     why));
+  CHECK(!run_allowed(V{"/usr/bin/journalctl", "--rotate"}, why));
+  CHECK(!run_allowed(V{"/usr/sbin/smartctl", "-j", "-a", "-n", "standby", "-d", "sat", "/etc/shadow"}, why));
+  CHECK(!run_allowed(V{"/usr/sbin/smartctl", "-j", "-a", "-n", "standby", "-d", "sat", "/dev/../etc/shadow"}, why));
+  CHECK(!run_allowed(V{"/usr/sbin/smartctl", "-s", "off", "/dev/sda"}, why));
+  CHECK(!run_allowed(V{"/usr/bin/rpm", "-e", "openssh"}, why));
+  CHECK(!run_allowed(V{}, why));
+}
+
+TEST_CASE("privsep: the broker's file allowlist (D314)") {
+  Config cfg;
+  cfg.web.webroot = "/srv/www";
+  cfg.collectors.ssh.auth_log = "/var/log/custom-auth.log";
+  FileAllow a = build_allowlist(cfg, {"/var/lib/php/sessions"});
+  CHECK(a.file_ok("/var/log/auth.log"));
+  CHECK(a.file_ok("/var/log/custom-auth.log"));
+  CHECK(a.file_ok("/var/log/apache2/access.log.1"));
+  CHECK(a.file_ok("/srv/www/site/index.php"));
+  CHECK(a.file_ok("/var/lib/php/sessions/sess_abc"));
+  CHECK(a.file_ok("/dev/kmsg"));
+  CHECK(a.dir_ok("/srv/www"));
+  CHECK(a.dir_ok("/srv/www/site"));
+  CHECK(!a.file_ok("/etc/shadow"));
+  CHECK(!a.file_ok("/var/log/auth.log.1"));
+  CHECK(!a.file_ok("/srv/wwwx/index.php"));
+  CHECK(!a.dir_ok("/var/log"));
+  CHECK(!a.file_ok("/root/.ssh/id_rsa"));
+}
+
+TEST_CASE("privsep: a stat survives the collect channel") {
+  struct stat st {};
+  CHECK(::stat("/", &st) == 0);
+  const json j = json::array({st.st_mode, st.st_uid, st.st_gid, static_cast<std::uint64_t>(st.st_size),
+                              static_cast<std::uint64_t>(st.st_ino), static_cast<std::uint64_t>(st.st_dev),
+                              static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec,
+                              static_cast<std::int64_t>(st.st_ctim.tv_sec) * 1000000000 + st.st_ctim.tv_nsec,
+                              static_cast<std::uint64_t>(st.st_nlink)});
+  struct stat back {};
+  CHECK(stat_from_json(j, back));
+  CHECK(back.st_mode == st.st_mode);
+  CHECK(back.st_ino == st.st_ino);
+  CHECK(back.st_mtim.tv_sec == st.st_mtim.tv_sec);
+  CHECK(back.st_mtim.tv_nsec == st.st_mtim.tv_nsec);
+  CHECK(!stat_from_json(json::array({1, 2}), back));
+  CHECK(!stat_from_json(json::array({"a", 2, 3, 4, 5, 6, 7, 8, 9}), back));
+}
+
+TEST_CASE("privsep: the broker sets only the collectors' audit rules (D314)") {
+  using collectors::audit::rule_allowed;
+  using collectors::audit::kArchX86_64;
+  CHECK(rule_allowed(kArchX86_64, {175, 176, 313}, {}, "eclipse_mod"));
+  CHECK(rule_allowed(kArchX86_64, {59, 322, 231}, {{AUDIT_LOGINUID, AUDIT_NOT_EQUAL, 4294967295U}}, "eclipse_cmd"));
+  CHECK(rule_allowed(kArchX86_64, {59, 322, 42}, {{AUDIT_UID, AUDIT_EQUAL, 33}}, "eclipse_memf"));
+  CHECK(rule_allowed(kArchX86_64, {33, 292}, {{AUDIT_ARG1, AUDIT_LESS_THAN_OR_EQUAL, 2}, {AUDIT_SUCCESS, AUDIT_EQUAL, 1}},
+                     "eclipse_memf"));
+  CHECK(!rule_allowed(kArchX86_64, {59}, {}, "other"));
+  CHECK(!rule_allowed(kArchX86_64, {2}, {}, "eclipse_mod"));
+  CHECK(!rule_allowed(kArchX86_64, {59, 322, 231}, {}, "eclipse_cmd"));
+  CHECK(!rule_allowed(kArchX86_64, {59}, {{AUDIT_UID, AUDIT_NOT_EQUAL, 0}}, "eclipse_memf"));
+  CHECK(!rule_allowed(0x1234, {59}, {}, "eclipse_mod"));
+}
+
+TEST_CASE("privsep: a PEER frame carries an fd over the stream channel (D313)") {
+  int sv[2];
+  CHECK(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0);
+  int pipe_fds[2];
+  CHECK(::pipe(pipe_fds) == 0);
+  Channel a(sv[0]), b(sv[1]);
+  CHECK(a.send(Msg::Batch, "e 1 1\n[]"));
+  CHECK(a.send_with_fd(Msg::Peer, "", pipe_fds[0], 2000));
+  ::close(pipe_fds[0]);
+  proto::Frame f;
+  CHECK(b.recv_blocking(f, 2000));
+  CHECK_EQ(f.type, static_cast<std::uint8_t>(Msg::Batch));
+  CHECK(b.recv_blocking(f, 2000));
+  CHECK_EQ(f.type, static_cast<std::uint8_t>(Msg::Peer));
+  const int got = b.take_fd();
+  CHECK(got >= 0);
+  CHECK_EQ(b.take_fd(), -1);
+  if (got >= 0) {
+    CHECK(::write(pipe_fds[1], "x", 1) == 1);
+    char c = 0;
+    CHECK(::read(got, &c, 1) == 1);
+    CHECK_EQ(c, 'x');
+    ::close(got);
+  }
+  ::close(pipe_fds[1]);
+}
+
+TEST_CASE("privsep: bpf keeps the broker's requests and collect's apart (D313)") {
+  CHECK(bpf_control_op(BpfOp::Hello));
+  CHECK(bpf_control_op(BpfOp::Peer));
+  CHECK(bpf_control_op(BpfOp::MfFds));
+  CHECK(bpf_control_op(BpfOp::MfShutdown));
+  CHECK(bpf_control_op(BpfOp::Stop));
+  CHECK(!bpf_control_op(BpfOp::EdrOpen));
+  CHECK(!bpf_control_op(BpfOp::MfOpen));
+  CHECK(!bpf_control_op(BpfOp::MfEgress));
+  BpfRequest r;
+  std::string err;
+  CHECK(parse_bpf_request(R"({"op":"peer","args":{}})", r, err));
+  CHECK(r.op == BpfOp::Peer);
+  CHECK(parse_bpf_request(R"({"op":"mf_fds","args":{}})", r, err));
 }

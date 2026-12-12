@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <string_view>
 
@@ -29,6 +30,9 @@ enum class Msg : std::uint8_t {
   HelloInfo = 0x81, /* JSON: hostname, boot_id, emergency_ssh */
   Batch = 0x82,     /* "e|m TOP COUNT\n" + JSON array of events or samples */
   Stop = 0x83,      /* empty: flush, spool what is unacked, exit */
+  /* PLAN 14.23.3 (D313, D318) */
+  Peer = 0x84,      /* empty, with collect's channel as an fd */
+  BrokerInv = 0x85, /* JSON: the broker's inventory keys (mode, emergency_ssh, privsep) */
   /* net to broker */
   Link = 0x90,   /* JSON: phase, gen, queued, outbox, shed */
   Server = 0x91, /* JSON: HelloAck facts (status, intervals, command key) */
@@ -37,6 +41,10 @@ enum class Msg : std::uint8_t {
 
 /* Server frame types the broker may have net send. */
 bool forward_to_server_ok(std::uint16_t channel, std::uint8_t type);
+/* PLAN 14.23.3 (D318): server frame types net takes from collect (the
+   inventory and bundles) and hands to it (bundle acks). */
+bool from_collect_ok(std::uint16_t channel, std::uint8_t type);
+bool to_collect_ok(std::uint16_t channel, std::uint8_t type);
 /* Server frame types net hands to the broker. */
 bool forward_to_broker_ok(std::uint16_t channel, std::uint8_t type);
 
@@ -75,9 +83,15 @@ class Channel {
   bool recv_blocking(proto::Frame& f, int timeout_ms);
   /* Blocks up to timeout_ms until the queue is written. */
   bool flush_blocking(int timeout_ms);
+  /* Writes the queue, then one frame with fd attached (SCM_RIGHTS), both
+     within timeout_ms. The fd is not closed. */
+  bool send_with_fd(Msg m, std::string_view payload, int fd, int timeout_ms);
+  /* The oldest fd that arrived with a frame, or -1; the caller owns it. */
+  int take_fd();
 
  private:
   int fd_;
+  std::deque<int> fds_;
   std::string out_;
   std::size_t off_ = 0;
   proto::FrameReader reader_;

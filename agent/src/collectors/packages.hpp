@@ -34,6 +34,9 @@
 
 namespace eclipse::collectors {
 
+/* rpm -qa's query format; the broker's run table matches it (D314). */
+inline constexpr const char* kRpmQueryFormat = "%{NAME}\\t%{EPOCH}:%{VERSION}-%{RELEASE}\\t%{ARCH}\\n";
+
 struct Package {
   std::string name;
   std::string version;
@@ -47,7 +50,6 @@ std::vector<Package> parse_dpkg_status(std::string_view text, std::size_t max = 
 /* rpm -qa --qf with kRpmQueryFormat: name TAB epoch:version-release TAB
    arch per line. An epoch of "(none)" is dropped, and gpg-pubkey entries
    (imported keys, not packages) are skipped. */
-extern const char* const kRpmQueryFormat;
 std::vector<Package> parse_rpm_qa(std::string_view text, std::size_t max = 20000);
 
 /* apk's installed database: stanzas split by blank lines, P: name,

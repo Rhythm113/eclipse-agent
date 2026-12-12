@@ -19,6 +19,7 @@
 #include "collectors/modules.hpp"
 #include "core/fsutil.hpp"
 #include "core/log.hpp"
+#include "core/privops.hpp"
 #include "edr/edr.hpp"
 
 namespace eclipse::collectors::cmdmon {
@@ -157,13 +158,6 @@ void emit(Sink& sink, std::int64_t ts, const char* type, int severity, json fiel
   e.fields = std::move(fields);
   e.raw = std::move(raw);
   sink.event(std::move(e));
-}
-
-std::string read_link(const std::string& p) {
-  char buf[4096];
-  const ssize_t n = ::readlink(p.c_str(), buf, sizeof(buf) - 1);
-  if (n <= 0) return {};
-  return std::string(buf, static_cast<std::size_t>(n));
 }
 
 }
@@ -946,7 +940,8 @@ void CommandCollector::deliver(std::vector<AuditExecs::Done>& done, Sink& sink) 
       continue;
     }
     if (d.e.ppid != 0 && d.e.ppid != kNoAuid) {
-      d.e.parent = read_link("/proc/" + std::to_string(d.e.ppid) + "/exe");
+      /* Another user's parent comes from the broker in collect (D314). */
+      d.e.parent = privops::proc_link("/proc", static_cast<int>(d.e.ppid), "exe");
       if (d.e.parent.empty()) {
         if (auto c = fs::read_file("/proc/" + std::to_string(d.e.ppid) + "/comm", 256)) {
           std::string comm = *c;

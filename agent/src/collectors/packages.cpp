@@ -63,7 +63,6 @@ void stat_into(std::string& sig, const std::string& path) {
 
 }
 
-const char* const kRpmQueryFormat = "%{NAME}\\t%{EPOCH}:%{VERSION}-%{RELEASE}\\t%{ARCH}\\n";
 
 std::vector<Package> parse_rpm_qa(std::string_view text, std::size_t max) {
   std::vector<Package> out;

@@ -42,6 +42,10 @@
 
 namespace eclipse::collectors {
 
+/* journalctl's field list; the broker's run table matches it (D314). */
+inline constexpr const char* kSyslogJournalFields =
+    "--output-fields=MESSAGE,PRIORITY,SYSLOG_FACILITY,SYSLOG_IDENTIFIER,_PID,_COMM,_UID,_TRANSPORT,_SYSTEMD_UNIT";
+
 constexpr std::size_t kSyslogMaxMessage = 2048;
 
 /* What the server can change with syslog.set. */
