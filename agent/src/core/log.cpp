@@ -7,6 +7,7 @@
 
 #include "core/log.hpp"
 
+#include <sys/prctl.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -33,6 +34,8 @@ const char* level_name(Level l) {
 }
 
 }
+
+void name_thread(const char* name) { (void)::prctl(PR_SET_NAME, name, 0, 0, 0); }
 
 void set_level(Level level) { g_level.store(static_cast<int>(level)); }
 

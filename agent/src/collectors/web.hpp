@@ -203,6 +203,7 @@ class WebStatusCollector : public Collector {
                      std::string host_root = "");
   const char* name() const override { return "web-status"; }
   std::int64_t interval_ms() const override { return cfg_.status_interval_sec * 1000LL; }
+  bool stretchable() const override { return true; }
   std::int64_t first_delay_ms() const override { return 5000; }
   void tick(std::int64_t wall_ms, Sink& sink) override;
 

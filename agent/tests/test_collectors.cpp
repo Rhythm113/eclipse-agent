@@ -377,7 +377,7 @@ TEST_CASE("ssh: collector tails auth.log") {
   opt.source = "auth.log";
   opt.auth_log = log;
   StateStore st("");
-  SshCollector c(opt, &st, "/nonexistent-utmp", "/nonexistent-wtmp");
+  SshCollector c(opt, &st, nullptr, "/nonexistent-utmp", "/nonexistent-wtmp");
   Sink sink;
   c.tick(wall_now_ms(), sink);
   CHECK(drain_events(sink).empty()); /* first run starts at the end */

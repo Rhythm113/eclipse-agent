@@ -46,7 +46,9 @@ namespace {
 
 using nlohmann::json;
 
-constexpr std::int64_t kTickMs = 2000;
+/* Block expiry and scheduled updates; 5 s since Phase 26b (nftables and
+   ufw expire blocks on their own). */
+constexpr std::int64_t kTickMs = 5000;
 constexpr std::size_t kMaxSessions = 200;
 constexpr std::size_t kMaxOwnerFds = 200000;
 
@@ -108,7 +110,10 @@ Runner::~Runner() { stop(); }
 void Runner::start() {
   if (thread_.joinable()) return;
   stop_ = false;
-  thread_ = std::thread([this] { loop(); });
+  thread_ = std::thread([this] {
+    log::name_thread("ecl-actions");
+    loop();
+  });
 }
 
 void Runner::stop() {

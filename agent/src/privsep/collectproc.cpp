@@ -27,6 +27,7 @@
 #include "collectors/cmdmon.hpp"
 #include "collectors/collector.hpp"
 #include "collectors/crash.hpp"
+#include "collectors/journal.hpp"
 #include "collectors/db.hpp"
 #include "collectors/disk.hpp"
 #include "collectors/edr.hpp"
@@ -49,6 +50,7 @@
 #include "core/load.hpp"
 #include "core/log.hpp"
 #include "core/privops.hpp"
+#include "core/profile.hpp"
 #include "core/state.hpp"
 #include "edr/dns.hpp"
 #include "edr/edr.hpp"
@@ -117,7 +119,10 @@ class BrokerClient final : public privops::Broker {
  public:
   explicit BrokerClient(int fd) : fd_(fd) {
     if (::pipe2(wake_, O_CLOEXEC | O_NONBLOCK) != 0) wake_[0] = wake_[1] = -1;
-    reader_ = std::thread([this] { read_loop(); });
+    reader_ = std::thread([this] {
+      log::name_thread("ecl-broker-rd");
+      read_loop();
+    });
   }
 
   ~BrokerClient() override {
@@ -508,6 +513,7 @@ class Collect {
       if (now >= next_drain_) {
         drain(now);
         next_drain_ = now + kDrainMs;
+        tune(now);
       }
       if (link_active() && now >= next_inventory_) {
         send_inventory();
@@ -542,16 +548,61 @@ class Collect {
  private:
   bool link_active() const { return net_ != nullptr && phase_ == "active"; }
 
+  /* Phase 26c/26d: periodic collectors stretch by the profile, twice as
+     much at load level 2 and above; freed heap goes back on the
+     profile's beat. */
+  void tune(std::int64_t now) {
+    if (!hub_) return;
+    const int pct = prof_.stretch_pct * (load::level() >= 2 ? 2 : 1);
+    if (pct != hub_->stretch()) hub_->set_stretch(pct);
+    if (prof_.trim_every_ms > 0 && now >= next_trim_) {
+      next_trim_ = now + prof_.trim_every_ms;
+      profile::trim_heap();
+    }
+  }
+
+  json profile_set(const json& args, std::string& error) {
+    const std::string name = args.is_object() ? args.value("profile", std::string()) : std::string();
+    if (!profile::valid_name(name)) {
+      error = "profile must be auto, minimal, standard or full";
+      return nullptr;
+    }
+    if (!profile::save_choice(cfg_.state_dir, name, error)) return nullptr;
+    /* Intervals, the Sink and heap trimming change now; ring buffers and
+       cache sizes when the agent starts again. */
+    const auto next = profile::resolve(name, profile::mem_total());
+    prof_.chosen = next.chosen;
+    prof_.name = next.name;
+    prof_.stretch_pct = next.stretch_pct;
+    prof_.trim_every_ms = next.trim_every_ms;
+    prof_.sink_events = next.sink_events;
+    prof_.sink_samples = next.sink_samples;
+    sink_.set_limits(next.sink_events, next.sink_samples);
+    sink_.set_section("profile", profile::to_json(next), true);
+    log::info("profile set to ", name, " (", next.name, ")");
+    return json{{"profile", name}, {"effective", next.name}, {"restart_for", json::array({"ring buffers", "cache sizes"})}};
+  }
+
   void start_collectors() {
     using collectors::Hub;
     const std::string sd = cfg_.state_dir;
     state_ = std::make_unique<StateStore>(sd + "/collector-state.json");
     hub_ = std::make_unique<Hub>(sink_);
+    prof_ = profile::current();
+    sink_.set_limits(prof_.sink_events, prof_.sink_samples);
+    hub_->set_stretch(prof_.stretch_pct);
+    sink_.set_section("profile", profile::to_json(prof_), false);
+    log::info("collect: profile ", prof_.name, " (", prof_.chosen, ", ", prof_.mem_total >> 20, " MB of RAM)");
     const auto& c = cfg_.collectors;
+    /* One journal reader for ssh, crash and syslog (Phase 26a, D348),
+       added first so it runs before them on the fast lane. */
+    auto feed_owner = std::make_unique<collectors::journal::Feed>(state_.get());
+    collectors::journal::Feed* feed = feed_owner.get();
+    hub_->add(std::move(feed_owner), Hub::Lane::Fast);
     if (c.disk.enabled) hub_->add(std::make_unique<collectors::DiskCollector>(c.disk), Hub::Lane::Fast);
     if (c.kernel_modules.enabled)
       hub_->add(std::make_unique<collectors::ModulesCollector>(c.kernel_modules, state_.get()), Hub::Lane::Fast);
-    if (c.ssh.enabled) hub_->add(std::make_unique<collectors::SshCollector>(c.ssh, state_.get()), Hub::Lane::Fast);
+    if (c.ssh.enabled) hub_->add(std::make_unique<collectors::SshCollector>(c.ssh, state_.get(), feed), Hub::Lane::Fast);
     if (c.network.enabled) hub_->add(std::make_unique<collectors::NetCollector>(c.network), Hub::Lane::Fast);
     if (c.smart.enabled) hub_->add(std::make_unique<collectors::SmartCollector>(c.smart, state_.get()), Hub::Lane::Slow);
     if (c.updates.enabled)
@@ -559,7 +610,7 @@ class Collect {
     if (c.memsec.enabled)
       hub_->add(std::make_unique<collectors::MemsecCollector>(c.memsec, state_.get()), Hub::Lane::Slow);
     if (c.crashes.enabled)
-      hub_->add(std::make_unique<collectors::CrashCollector>(c.crashes, state_.get()), Hub::Lane::Fast);
+      hub_->add(std::make_unique<collectors::CrashCollector>(c.crashes, state_.get(), feed), Hub::Lane::Fast);
     if (c.packages.enabled) hub_->add(std::make_unique<collectors::PackagesCollector>(c.packages), Hub::Lane::Slow);
     if (c.scripts.enabled) {
       hub_->add(std::make_unique<collectors::scripts::ScriptsCollector>(c.scripts, state_.get()), Hub::Lane::Scripts);
@@ -605,8 +656,9 @@ class Collect {
     }
     syslog_ = std::make_shared<collectors::SyslogControl>(sd + "/syslog.json");
     syslog_->load(c.syslog);
-    hub_->add(std::make_unique<collectors::SyslogCollector>(syslog_, c.syslog, c.crashes.enabled, state_.get()),
-              Hub::Lane::Fast);
+    hub_->add(
+        std::make_unique<collectors::SyslogCollector>(syslog_, c.syslog, c.crashes.enabled, state_.get(), feed),
+        Hub::Lane::Fast);
     if (cfg_.mode != "none") {
       hub_->add(std::make_unique<collectors::WebLogCollector>(cfg_.mode, cfg_.web, state_.get()), Hub::Lane::Fast);
       hub_->add(std::make_unique<collectors::WebStatusCollector>(cfg_.mode, cfg_.web, state_.get(), sd),
@@ -713,7 +765,9 @@ class Collect {
             gen_ = j.value("gen", gen_);
             send_inventory();
             next_inventory_ = now + iv_inventory_ms_;
-            next_sample_ = std::min(next_sample_, now + iv_metrics_ms_);
+            /* A fresh link (a new collect, a reconnect) gets metrics within a
+               second, not at the next 10 s beat (Phase 26b). */
+            next_sample_ = std::min(next_sample_, now + 1000);
           }
           return;
         }
@@ -889,6 +943,8 @@ class Collect {
       } else {
         data = memf_control_->apply(args, error);
       }
+    } else if (name == "profile.set") {
+      data = profile_set(args, error);
     } else if (name == "load.set") {
       if (!guard_) {
         error = "the load guard is not running";
@@ -931,6 +987,8 @@ class Collect {
   std::shared_ptr<memf::Control> memf_control_;
   std::unique_ptr<load::Guard> guard_;
   std::unique_ptr<transport::BundleUploader> uploader_;
+  profile::Settings prof_;
+  std::int64_t next_trim_ = 0;
 
   std::unique_ptr<Channel> net_;
   std::string phase_ = "down";
@@ -981,6 +1039,9 @@ int collect_main(const std::string& dir, const std::atomic<bool>& stop) {
     return 2;
   }
   (void)::fcntl(kChildFd, F_SETFD, FD_CLOEXEC);
+  /* libsystemd is loaded before the sandbox goes up: the loader reads
+     ld.so.cache and maps the library and what it needs (D348). */
+  (void)collectors::journal::preload();
   LockFacts facts;
   std::string err;
   if (!lock_down(Profile::Collect, std::vector<std::string>{dir}, 0, facts, err)) {
@@ -1003,6 +1064,11 @@ int collect_main(const std::string& dir, const std::atomic<bool>& stop) {
   const std::string level = text_of(cfg_msg, "log_level");
   if (!level.empty()) log::set_level(level);
   cfg.state_dir = dir;
+  /* Phase 26d: profile.set's choice wins over the config's. */
+  {
+    const std::string chosen = profile::load_choice(dir);
+    profile::set_current(profile::resolve(chosen.empty() ? cfg.profile : chosen, profile::mem_total()));
+  }
   std::vector<int> pids;
   for (const auto& p : cfg_msg.value("pids", json::array())) {
     if (p.is_number_integer() && pids.size() < 64) pids.push_back(p.get<int>());

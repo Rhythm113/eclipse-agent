@@ -28,7 +28,7 @@
 
 #include <nlohmann/json.hpp>
 
-#include "collectors/ssh.hpp"
+#include "collectors/journal.hpp"
 #include "core/fsutil.hpp"
 #include "core/privops.hpp"
 #include "privsep/bpfclient.hpp"
@@ -343,8 +343,8 @@ int attack_collect_main() {
   ask("broker: open /root/.ssh/id_rsa", "file_open", json{{"path", "/root/.ssh/id_rsa"}}, false);
   ask("broker: run /bin/sh", "run_start", json{{"argv", {"/bin/sh", "-c", "id"}}}, false);
   ask("broker: journalctl with a made-up cursor", "run_start",
-      json{{"argv", {"/usr/bin/journalctl", "-f", "-q", "-o", "json", "--no-pager", collectors::kSshJournalFields,
-                     "--after-cursor=x$(id)", "SYSLOG_IDENTIFIER=sshd", "SYSLOG_IDENTIFIER=sshd-session"}}},
+      json{{"argv", {"/usr/bin/journalctl", "-f", "-q", "-o", "json", "--no-pager", collectors::journal::kFields,
+                     "--after-cursor=x$(id)"}}},
       false);
   ask("broker: stop pid 1", "signal", json{{"pid", 1}, {"start", 1}, {"sig", SIGSTOP}}, false);
   ask("broker: stop the broker", "signal",

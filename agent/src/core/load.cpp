@@ -106,6 +106,11 @@ std::map<std::string, std::uint64_t> take_shed() {
   return out;
 }
 
+bool shed_pending() {
+  std::lock_guard<std::mutex> lock(g_mu);
+  return !g_shed.empty();
+}
+
 std::map<std::string, std::uint64_t> ring_totals() {
   std::lock_guard<std::mutex> lock(g_mu);
   return g_ring;
@@ -817,6 +822,7 @@ void Guard::start() {
     stop_ = false;
   }
   thread_ = std::thread([this] {
+    log::name_thread("ecl-load");
     for (;;) {
       try {
         tick(collectors::mono_now_ms(), collectors::wall_now_ms());
@@ -855,7 +861,7 @@ void Guard::measure(std::int64_t mono_ms, double* m) {
   double dt = measured_ ? static_cast<double>(mono_ms - last_mono_) / 1000.0 : 1.0;
   if (dt <= 0.05) dt = 0.05;
   m[kSinkEps] = measured_ && st.received >= last_received_ ? static_cast<double>(st.received - last_received_) / dt : 0;
-  m[kSinkFill] = static_cast<double>(std::max(st.peak, st.size)) / static_cast<double>(collectors::Sink::kMaxEvents);
+  m[kSinkFill] = static_cast<double>(std::max(st.peak, st.size)) / static_cast<double>(sink_.max_events());
   m[kOutbox] = static_cast<double>(g_outbox.load(std::memory_order_relaxed));
   std::uint64_t ring = 0;
   for (const auto& [obj, n] : ring_totals()) ring += n;

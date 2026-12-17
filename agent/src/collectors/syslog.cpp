@@ -14,7 +14,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <regex>
 
 #include "collectors/crash.hpp"
 #include "collectors/ssh.hpp"
@@ -28,7 +27,6 @@ namespace {
 
 using nlohmann::json;
 
-constexpr std::size_t kMaxBuffer = 4u << 20;
 constexpr std::size_t kFileChunk = 1u << 20;
 constexpr std::int64_t kMinuteMs = 60000;
 constexpr std::size_t kMaxSeen = 500;
@@ -312,15 +310,15 @@ Event syslog_event(const SyslogRecord& r) {
 /* ---- collector ---- */
 
 SyslogCollector::SyslogCollector(std::shared_ptr<SyslogControl> control, SyslogOptions opt, bool crashes_on,
-                                 StateStore* state)
-    : control_(std::move(control)), opt_(std::move(opt)), crashes_on_(crashes_on), state_(state) {
+                                 StateStore* state, journal::Feed* feed)
+    : control_(std::move(control)), opt_(std::move(opt)), crashes_on_(crashes_on), state_(state), feed_(feed) {
   s_ = control_->get();
   gen_ = control_->generation();
 }
 
 void SyslogCollector::choose_source() {
   last_choose_ = mono_now_ms();
-  const bool journal_ok = ::access("/usr/bin/journalctl", X_OK) == 0 && fs::exists("/run/systemd/journal/socket");
+  const bool journal_ok = feed_ && feed_->available();
   std::string file;
   for (const auto& f : opt_.files) {
     if (fs::exists(f)) {
@@ -340,60 +338,31 @@ void SyslogCollector::choose_source() {
   file_ = next == "file" ? file : std::string();
 }
 
-void SyslogCollector::start_journal() {
-  static const std::regex kCursor("^[A-Za-z0-9=;_-]{1,512}$");
-  std::vector<std::string> argv = {
-      "/usr/bin/journalctl", "-f", "-q", "-o", "json", "--no-pager", kSyslogJournalFields,
-      "--priority=" + std::to_string(s_.min_priority)};
-  std::string cursor;
-  if (state_) {
-    auto c = state_->get("syslog_journal_cursor");
-    if (c.is_string()) cursor = c.get<std::string>();
-  }
-  if (!cursor.empty() && std::regex_match(cursor, kCursor)) argv.push_back("--after-cursor=" + cursor);
-  else argv.push_back("--lines=0");
-  std::string err;
-  child_ = proc::Child::spawn(argv, err);
-  buf_.clear();
-  if (!child_) {
-    log::warn("syslog collector: cannot start journalctl: ", err);
-    restart_at_ = mono_now_ms() + backoff_ms_;
-    backoff_ms_ = std::min<std::int64_t>(backoff_ms_ * 2, 60000);
-  }
+bool SyslogCollector::journal_wants(const json& entry) const {
+  auto it = entry.find("PRIORITY");
+  if (it == entry.end() || !it->is_string()) return false;
+  const auto& p = it->get_ref<const std::string&>();
+  return p.size() == 1 && p[0] >= '0' && p[0] - '0' <= s_.min_priority;
 }
 
-void SyslogCollector::stop_journal() {
-  child_.reset();
-  buf_.clear();
-  restart_at_ = 0;
-}
-
-void SyslogCollector::on_readable(std::int64_t wall_ms, Sink& sink) {
-  (void)wall_ms;
-  if (!child_) return;
-  const bool alive = child_->read_some(buf_, kMaxBuffer);
-  std::size_t pos = 0;
-  while (true) {
-    auto nl = buf_.find('\n', pos);
-    if (nl == std::string::npos) break;
-    handle_journal_line(std::string_view(buf_).substr(pos, nl - pos), sink);
-    pos = nl + 1;
+void SyslogCollector::follow_journal(bool on) {
+  if (!feed_ || on == feed_->subscribed(journal::Feed::Who::Syslog)) return;
+  if (!on) {
+    feed_->unsubscribe(journal::Feed::Who::Syslog);
+    return;
   }
-  buf_.erase(0, pos);
-  if (buf_.size() >= kMaxBuffer) buf_.clear();
-  if (!alive) {
-    child_.reset();
-    log::warn("syslog collector: journalctl exited, restarting in ", backoff_ms_ / 1000, " s");
-    restart_at_ = mono_now_ms() + backoff_ms_;
-    backoff_ms_ = std::min<std::int64_t>(backoff_ms_ * 2, 60000);
-  } else {
-    backoff_ms_ = 5000;
-  }
+  feed_->subscribe(
+      journal::Feed::Who::Syslog, [this](const json& e) { return journal_wants(e); },
+      [this](const json& e, Sink& s) { handle_journal_entry(e, s); });
 }
 
 void SyslogCollector::handle_journal_line(std::string_view line, Sink& sink) {
   auto j = json::parse(line, nullptr, false);
   if (j.is_discarded() || !j.is_object()) return;
+  handle_journal_entry(j, sink);
+}
+
+void SyslogCollector::handle_journal_entry(const json& j, Sink& sink) {
   SyslogRecord r;
   r.source = "journal";
   r.ts = wall_now_ms();
@@ -414,11 +383,6 @@ void SyslogCollector::handle_journal_line(std::string_view line, Sink& sink) {
   r.root = field_int(j, "_UID", -1) == 0;
   if (r.transport == "kernel") r.root = true;
   if (!r.message.empty()) handle(std::move(r), sink);
-  if (state_) {
-    if (auto it = j.find("__CURSOR"); it != j.end() && it->is_string() && it->get<std::string>().size() <= 512) {
-      state_->set("syslog_journal_cursor", it->get<std::string>());
-    }
-  }
 }
 
 void SyslogCollector::tail_file(Sink& sink) {
@@ -529,30 +493,24 @@ void SyslogCollector::report(std::int64_t wall_ms, Sink& sink) {
 void SyslogCollector::tick(std::int64_t wall_ms, Sink& sink) {
   const auto now = mono_now_ms();
   if (const auto g = control_->generation(); g != gen_) {
-    const int old_priority = s_.min_priority;
     s_ = control_->get();
     gen_ = g;
-    /* journalctl filters the priority; a new one needs a new child. */
-    if (child_ && s_.min_priority != old_priority) stop_journal();
+    /* The pre-filter reads s_.min_priority when it runs, so a new
+       priority needs nothing more. */
     last_choose_ = 0;
   }
   if (!s_.enabled) {
-    if (child_) stop_journal();
+    follow_journal(false);
     if (source_ != "off" && state_) {
-      /* Turned on again later, it starts with new messages. */
-      state_->set("syslog_journal_cursor", nullptr);
+      /* Turned on again later, a file tail starts with new lines. */
       state_->set("syslog_file", nullptr);
     }
     source_ = "off";
     file_.clear();
   } else {
     if (last_choose_ == 0 || (source_ == "none" && now - last_choose_ >= kMinuteMs)) choose_source();
-    if (source_ == "journal") {
-      if (!child_ && now >= restart_at_) start_journal();
-    } else {
-      if (child_) stop_journal();
-      if (source_ == "file") tail_file(sink);
-    }
+    follow_journal(source_ == "journal");
+    if (source_ == "file") tail_file(sink);
   }
   if (last_minute_ == 0 || now - last_minute_ >= kMinuteMs) {
     last_minute_ = now;

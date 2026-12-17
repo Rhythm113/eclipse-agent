@@ -421,7 +421,10 @@ class BpfProbe final : public Probe {
       resume_all(frozen_fd_, "startup", &resumed_);
     }
     last_hb_ms_.store(static_cast<std::int64_t>(mono_ns() / 1000000ULL));
-    watchdog_ = std::thread([this] { watch(); });
+    watchdog_ = std::thread([this] {
+      log::name_thread("ecl-memf-wd");
+      watch();
+    });
     return true;
   }
 
@@ -978,6 +981,9 @@ class BpfProbe final : public Probe {
       }
     }
     take_warning();
+    if (const auto rb = bpfenv::env().mf_ring_bytes; rb != 0) {
+      if (auto* m = bpf_object__find_map_by_name(obj_, "mf_events")) (void)bpf_map__set_max_entries(m, rb);
+    }
     const int rc = bpfc::load(obj_, btf_path_);
     if (rc != 0) {
       const auto w = take_warning();

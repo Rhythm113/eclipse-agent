@@ -450,7 +450,10 @@ std::string ensure_host_key(const std::string& path, std::string& err) {
 
 ShellServer::ShellServer(const ShellContext& ctx, int fd, std::uint16_t channel)
     : ctx_(ctx), channel_(channel), fd_(fd) {
-  thread_ = std::thread([this] { run(); });
+  thread_ = std::thread([this] {
+    log::name_thread("ecl-ssh");
+    run();
+  });
 }
 
 void ShellServer::request_stop() {

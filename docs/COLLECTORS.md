@@ -25,7 +25,7 @@ the same lane.
 
 | Lane | Collectors |
 |---|---|
-| Fast | `disk`, `kernel_modules`, `ssh`, `network`, `crashes`, `syslog`, `web-log` |
+| Fast | `journal` (the shared journal reader), `disk`, `kernel_modules`, `ssh`, `network`, `crashes`, `syslog`, `web-log` |
 | Slow | `smart`, `updates`, `memsec`, `packages` |
 | Web | `web-status` |
 | Db | `mysql`, `postgresql:<db>` |
@@ -35,6 +35,13 @@ the same lane.
 
 The system metrics and the host inventory run on the collect process's own
 thread instead.
+
+A lane sleeps until its next tick or until one of its sources becomes
+readable; stopping the agent wakes it at once (Phase 26b; it used to wake
+every 500 ms). Periodic collectors marked "stretch" in the summary run at
+a longer interval under the host profile (`minimal`: three times as long)
+and twice as long again at load level 2 and above (Phase 26d). Detections
+never stretch.
 
 ### The collect process
 
@@ -50,7 +57,8 @@ asked of the root broker, which checks each request:
 |---|---|---|
 | A root-only log, a web root, a PHP session folder, `/dev/kmsg` | ssh, syslog, web-log, web-status, crashes, memsec | `file_open`, `file_list`, `file_stat`, only for paths on the allowlist built from `agent.conf` |
 | Another user's `/proc/PID/exe`, `cwd`, `fd`, `maps`, `mem`, `environ` | edr, commands, memsec, memforensics | `proc_link`, `proc_fds`, `proc_open` with the process's start time, rate limited |
-| An external program | ssh, crashes, syslog (journalctl), updates, packages (rpm), smart | `run_start` with an argv from a fixed table |
+| The systemd journal | journal | not the broker: collect reads the files with the group `systemd-journal` the broker starts it with |
+| An external program | journal (journalctl, only where libsystemd is missing), updates, packages (rpm), smart | `run_start` with an argv from a fixed table |
 | A custom script | scripts | the broker checks `scripts.d` and starts the script as before; collect reads its output |
 | Audit rules and the audit feed | kernel_modules, commands, memforensics (tier C) | the three rule sets only; a bound read socket |
 | A database login | mysql, postgresql | the broker reads the password file and logs in; collect gets the socket |
@@ -104,18 +112,19 @@ from, straight to the network process.
 | Collector | Lane | Interval | First delay | Turned on by | Event types |
 |---|---|---|---|---|---|
 | system metrics | session | server `metrics_sec` (10 s) | at start | always | none |
-| `disk` | Fast | 30 s | 0 | `enabled` (on) | none |
-| `network` | Fast | 5 s | 0 | `enabled` (on) | `net.spike.*` |
-| `smart` | Slow | 3600 s | 15 s | `enabled` (on) | `disk.smart.*` |
-| `kernel_modules` | Fast | 10 s, audit as it arrives | 0 | `enabled` (on) | `kernel.*` |
-| `packages` | Slow | 60 s | 3 s | `enabled` (on) | none |
-| `updates` | Slow | 60 s | 5 s | `enabled` (on) | `package.*`, `updates.*` |
-| `memsec` | Slow | 300 s | 15 s | `enabled` (on) | `memsec.*` |
+| `disk` | Fast | 30 s, stretch | 0 | `enabled` (on) | none |
+| `network` | Fast | 5 s, stretch | 0 | `enabled` (on) | `net.spike.*` |
+| `smart` | Slow | 3600 s, stretch | 15 s | `enabled` (on) | `disk.smart.*` |
+| `kernel_modules` | Fast | 10 s, stretch; audit as it arrives | 0 | `enabled` (on) | `kernel.*` |
+| `packages` | Slow | 60 s, stretch | 3 s | `enabled` (on) | none |
+| `updates` | Slow | 60 s, stretch | 5 s | `enabled` (on) | `package.*`, `updates.*` |
+| `memsec` | Slow | 300 s, stretch | 15 s | `enabled` (on) | `memsec.*` |
+| `journal` | Fast | as it arrives; 2 s tick | 0 | `ssh`, `crashes` or `syslog` on the journal | none |
 | `crashes` | Fast | as it arrives | 0 | `enabled` (on) | `crash.*` |
-| `ssh` | Fast | 1 s, log as it arrives | 0 | `enabled` (on) | `ssh.*` |
-| `syslog` | Fast | 1 s, log as it arrives | 0 | always added; `enabled` (on) at run time | `syslog.*` |
+| `ssh` | Fast | 5 s (1 s for auth.log), log as it arrives | 0 | `enabled` (on) | `ssh.*` |
+| `syslog` | Fast | 5 s (1 s for a file), log as it arrives | 0 | always added; `enabled` (on) at run time | `syslog.*` |
 | `web-log` | Fast | 1 s | 0 | top-level `mode` not `none` | `web.attack`, `web.error`, `web.spike.*`, `web.5xx.burst`, `web.scan`, `web.auth.burst` |
-| `web-status` | Web | 30 s | 5 s | top-level `mode` not `none` | `web.fpm.*`, `web.tomcat.app.*`, `web.file.*`, `web.baseline.created` |
+| `web-status` | Web | 30 s, stretch | 5 s | top-level `mode` not `none` | `web.fpm.*`, `web.tomcat.app.*`, `web.file.*`, `web.baseline.created` |
 | `mysql` | Db | 1 s | 2 s | `databases.mysql.enabled` (off) | `db.*` |
 | `postgresql:<db>` | Db | 1 s | 2.5 s | each name in `databases.postgresql.databases` (off) | `db.*` |
 | `edr` | Edr | 5 s, ring buffer as it arrives | 2 s | `collectors.edr.enabled` (on) | `edr.*` |
@@ -351,6 +360,7 @@ The host action `pkg.update` installs updates; the next check picks up the chang
 Memory-protection posture of the kernel and of every running program.
 
 - **Files:** `memsec.hpp`, `memsec.cpp`, `elfcheck.hpp`, `elfcheck.cpp`. **Lane:** Slow. **Timing:** `interval_sec`, first run after 15 s.
+- **Phase 26b:** a process keeps what a scan learned of it (its executable and the listening sockets it holds) while its start time and name are the same and its executable's path still names the same file; the next scan asks the broker only about new processes, or again about all of them when the host's set of listening sockets changed.
 
 | Key | Default | Range | Meaning |
 |---|---|---|---|
@@ -400,21 +410,35 @@ Memory-protection posture of the kernel and of every running program.
 
 **State:** `memsec_kernel`, `memsec_reported` (up to 2000 files).
 
+## journal
+
+One reader of the systemd journal for ssh, crashes and syslog (Phase 26a, D348). Before Phase 26 each of them ran its own `journalctl -f` child.
+
+- **Files:** `journal.hpp`, `journal.cpp`. **Lane:** Fast, ahead of the three collectors.
+- **Reading:** libsystemd's sd-journal, loaded with `dlopen("libsystemd.so.0")` before the collect sandbox goes up (the universal binary does not link it). The broker starts collect with the supplementary group `systemd-journal`, whose members may read the journal files.
+- **Two modes:** to catch up from the saved cursor it opens every journal file (`sd_journal_open`, local only); at their end it follows only the files journald writes to now, `system.journal` and `user-UID.journal` in `/var/log/journal/*/` and `/run/log/journal/*/` (`sd_journal_open_files`), watched by its own inotify (journald touches a file after each write). A rotation, a removed file or a new user journal in those folders starts another catch-up. So the archived files are not kept mapped. While catching up it reopens every hour.
+- **Fallback:** where libsystemd cannot be loaded or no file can be read, one `journalctl -f -q -o json --no-pager` with the union of the fields below and the cursor, started by the broker (run table).
+- **Fields read:** `MESSAGE`, `PRIORITY`, `SYSLOG_FACILITY`, `SYSLOG_IDENTIFIER`, `_PID`, `_UID`, `_COMM`, `_EXE`, `_SYSTEMD_UNIT`, `_TRANSPORT`, `COREDUMP_PID`, `COREDUMP_UID`, `COREDUMP_SIGNAL`, `COREDUMP_SIGNAL_NAME`, `COREDUMP_EXE`, `COREDUMP_COMM`, `COREDUMP_UNIT`, and the entry's time. The first three are read first; an entry no collector's pre-filter wants is skipped before the rest is read.
+- **Pre-filters:** ssh takes `SYSLOG_IDENTIFIER` `sshd` or `sshd-session`; crashes takes a `MESSAGE` with one of the crash words (the old `--grep` list, case sensitive); syslog takes a `PRIORITY` at or above `min_priority`.
+- **Batches:** at most 2000 entries a wakeup; a longer catch-up continues 20 ms later, so the fast lane is not held.
+
+**State:** `journal_cursor` (one for all three). At the first start after an upgrade it is seeded from the old `syslog_journal_cursor`, `crash_journal_cursor` or `ssh_journal_cursor`.
+
 ## crashes
 
 Program crashes, memory-corruption aborts and kernel faults.
 
 - **Files:** `crash.hpp`, `crash.cpp`. **Lane:** Fast.
-- **Timing:** messages are handled as soon as they arrive. The 1 s tick only picks the source and restarts the reader.
+- **Timing:** messages are handled as soon as they arrive. The 5 s tick picks the source and reports suppressed events.
 
 | Key | Default | Values |
 |---|---|---|
 | `enabled` | true | |
 | `source` | `auto` | `auto`, `journal` or `kmsg` |
 
-- **journal:** `journalctl -f -o json` with the message, sender and coredump fields, and `--grep` when journalctl supports it. Resumes after the saved cursor.
+- **journal:** through the shared journal reader (see journal), pre-filtered on the crash words. Resumes after the saved cursor.
 - **kmsg:** `/dev/kmsg`, replaying from the saved sequence number on the same boot.
-- `auto` prefers the journal. With neither, it checks again every 60 s. A dead reader restarts with a 5 s backoff doubling to 60 s.
+- `auto` prefers the journal. With neither, it checks again every 60 s. A dead /dev/kmsg reader restarts with a 5 s backoff doubling to 60 s.
 
 **Who is trusted**
 
@@ -442,7 +466,7 @@ Program crashes, memory-corruption aborts and kernel faults.
 | `crash.service` | 6 | `unit`, `process`, `code`, `status`, `signal_name` (a service dumped core or died on a fault signal) |
 | `crash.suppressed` | 6 | `count`; more than 120 crash events in a minute |
 
-**State:** `crash_journal_cursor`, `crash_kmsg`.
+**State:** `crash_kmsg` (the journal's cursor is the reader's).
 
 **Metrics, inventory:** none.
 
@@ -454,7 +478,7 @@ Login activity from sshd.
 
 - **Files:** `ssh.hpp`, `ssh.cpp`. The line parser is shared with syslog.
 - **Lane:** Fast. Added only when `collectors.ssh.enabled` is true.
-- **Timing:** every 1 s, no first delay. It also wakes as soon as journalctl writes.
+- **Timing:** every 5 s (every 1 s when it tails the auth log), no first delay. Journal messages arrive through the journal reader as they are written.
 
 **Config** (`collectors.ssh`)
 
@@ -466,10 +490,10 @@ Login activity from sshd.
 
 **Where it reads**
 
-- The journal is used when `/usr/bin/journalctl` runs and `/run/systemd/journal/socket` exists.
+- The journal is used when `/run/systemd/journal/socket` exists and the journal reader can read it (libsystemd or `/usr/bin/journalctl`).
 - The auth log is the configured file. Only when `auth_log` is left at the default does the agent fall back to `/var/log/secure`, then `/var/log/messages`.
 - `auto` prefers the journal, then the auth log. With neither, the source is `none` and is checked again every 60 s.
-- Journal command: `journalctl -f -q -o json --output-fields=MESSAGE,SYSLOG_IDENTIFIER,_PID`, filtered to `sshd` and `sshd-session`. It resumes after the saved cursor, or starts at new lines. If journalctl dies, it restarts with a backoff of 5 s doubling to 60 s.
+- Journal: the shared journal reader, pre-filtered to `sshd` and `sshd-session`. It resumes after the saved cursor, or starts at new lines.
 - Auth log: the agent remembers `{path, inode, offset}`. The first run starts at the end of the file. A new inode or a shorter file (rotation) restarts at 0. Each tick reads at most 16 MiB. Both the classic `Mon DD HH:MM:SS host tag[pid]:` format and RFC 3339 are read.
 
 **Events** (category `ssh`; `raw` is the log message)
@@ -502,7 +526,7 @@ Login activity from sshd.
 - `sessions`: `[{user, line, host, since}]` from `/var/run/utmp`.
 - `recent`: the newest 20 logins `{ts, user, line, host}` from `/var/log/wtmp`.
 
-**State:** `ssh_journal_cursor`, `ssh_authlog`.
+**State:** `ssh_authlog` (the journal's cursor is the reader's).
 
 ## syslog
 
@@ -510,7 +534,7 @@ Forwards selected system log messages.
 
 - **Files:** `syslog.hpp`, `syslog.cpp`.
 - **Lane:** Fast. Always added; the `enabled` setting decides at run time whether it sends anything, so the dashboard can turn it on and off.
-- **Timing:** every 1 s, no first delay. It also wakes as soon as journalctl writes.
+- **Timing:** every 5 s (every 1 s when it tails a file), no first delay. Journal messages arrive through the journal reader as they are written.
 
 **Config** (`collectors.syslog`)
 
@@ -532,12 +556,12 @@ The defaults forward only warnings and worse, at most 300 a minute. The ignored 
 - Changes `enabled`, `min_priority` (0-7 or a name such as `err` or `warning`), `facilities` (up to 24), `programs` and `ignore_programs` (up to 64 entries each, 1-128 printable characters, no spaces), and `max_per_minute`.
 - Any other key fails with `unknown setting X`. `source` and `files` can only be set in agent.conf.
 - The result is written to `state_dir/syslog.json` (mode 0600) and merged over agent.conf at every start. An invalid file is ignored with a warning.
-- A changed `min_priority` restarts journalctl, because it is passed as `--priority`.
-- Turning it off clears the read position, so turning it back on starts at new messages.
+- A changed `min_priority` applies to the next message: it is the journal reader's pre-filter.
+- Turning it off stops its subscription to the journal reader (and clears a file tail's position), so turning it back on starts at new messages.
 
 **Where it reads**
 
-- Journal: `journalctl -f -q -o json --priority=<min_priority>` with the fields MESSAGE, PRIORITY, SYSLOG_FACILITY, SYSLOG_IDENTIFIER, _PID, _COMM, _UID, _TRANSPORT and _SYSTEMD_UNIT. Resume and backoff work as for ssh.
+- Journal: the shared journal reader, pre-filtered on `PRIORITY` at or above `min_priority`; the fields MESSAGE, PRIORITY, SYSLOG_FACILITY, SYSLOG_IDENTIFIER, _PID, _COMM, _UID, _TRANSPORT and _SYSTEMD_UNIT are used.
 - File: position `{path, inode, offset}`, starting at the end on first run, at most 16 MiB a tick. A plain file has no priority, so it is guessed from words in the message (for example `fatal` gives 2, `error` or `denied` gives 3, `warn` gives 4, anything else 6). Such events carry `priority_guessed: true`.
 
 **Filters, in order**
@@ -558,7 +582,7 @@ The defaults forward only warnings and worse, at most 300 a minute. The ignored 
 
 **Inventory `syslog`** (every 60 s): the settings, `source`, `file`, and counters since start (`sent`, `filtered`, `duplicates`, `suppressed`), plus `seen`, the top 30 programs by message count.
 
-**State:** `syslog_journal_cursor`, `syslog_file`, `state_dir/syslog.json`.
+**State:** `syslog_file`, `state_dir/syslog.json` (the journal's cursor is the reader's).
 
 **Metrics:** none.
 

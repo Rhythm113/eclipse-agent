@@ -61,6 +61,7 @@ class DiskCollector : public Collector {
   DiskCollector(DiskOptions opt, std::string proc_root = "/proc", std::string sys_root = "/sys");
   const char* name() const override { return "disk"; }
   std::int64_t interval_ms() const override { return opt_.interval_sec * 1000LL; }
+  bool stretchable() const override { return true; }
   void tick(std::int64_t wall_ms, Sink& sink) override;
 
  private:

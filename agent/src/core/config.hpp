@@ -331,6 +331,8 @@ struct Config {
   std::string state_dir = "/var/lib/eclipse-agent";
   std::string log_level = "info";
   std::string mode = "none";
+  /* Host profile (Phase 26d, D349): auto, minimal, standard or full. */
+  std::string profile = "auto";
   WebConfig web;
   CollectorsConfig collectors;
   DatabasesConfig databases;

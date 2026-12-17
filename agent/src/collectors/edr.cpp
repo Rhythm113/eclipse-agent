@@ -23,6 +23,7 @@
 #include "core/load.hpp"
 #include "core/log.hpp"
 #include "core/privops.hpp"
+#include "core/profile.hpp"
 #include "edr_events.h"
 
 namespace eclipse::collectors {
@@ -140,7 +141,11 @@ bool EdrCollector::HashKey::operator<(const HashKey& o) const {
 
 EdrCollector::EdrCollector(const EdrOptions& opt, std::shared_ptr<edr::Control> control,
                            std::shared_ptr<edr::DnsControl> dns, std::shared_ptr<cmdmon::Engine> cmd)
-    : opt_(opt), control_(std::move(control)), dns_(std::move(dns)), cmd_(std::move(cmd)) {}
+    : opt_(opt), control_(std::move(control)), dns_(std::move(dns)), cmd_(std::move(cmd)) {
+  const auto p = profile::current();
+  max_procs_ = std::clamp<std::size_t>(p.edr_procs, 256, L::kMaxProcs);
+  max_hashes_ = std::clamp<std::size_t>(p.edr_hashes, 128, L::kMaxHashes);
+}
 
 EdrCollector::~EdrCollector() = default;
 
@@ -424,12 +429,12 @@ void EdrCollector::prune(std::int64_t wall_ms) {
       ++it;
     }
   }
-  if (procs_.size() > L::kMaxProcs) {
+  if (procs_.size() > max_procs_) {
     std::vector<std::pair<std::int64_t, std::uint32_t>> age;
     age.reserve(procs_.size());
     for (const auto& [pid, p] : procs_) age.emplace_back(p.seen, pid);
     std::sort(age.begin(), age.end());
-    for (std::size_t i = 0; i < age.size() - L::kMaxProcs * 3 / 4; ++i) procs_.erase(age[i].second);
+    for (std::size_t i = 0; i < age.size() - max_procs_ * 3 / 4; ++i) procs_.erase(age[i].second);
   }
   for (auto it = alerted_.begin(); it != alerted_.end();) {
     if (wall_ms - it->second >= L::kDedupeMs) {
@@ -467,7 +472,7 @@ const EdrCollector::Proc* EdrCollector::proc(std::uint32_t pid, std::int64_t wal
       }
     }
   }
-  if (procs_.size() >= L::kMaxProcs) prune(wall_ms);
+  if (procs_.size() >= max_procs_) prune(wall_ms);
   return &procs_.emplace(pid, std::move(p)).first->second;
 }
 
@@ -559,7 +564,7 @@ std::string EdrCollector::sha256_file(const std::string& path, std::uint32_t pid
     s.push_back(hex[md[i] >> 4]);
     s.push_back(hex[md[i] & 15]);
   }
-  if (hashes_.size() >= L::kMaxHashes) hashes_.clear();
+  if (hashes_.size() >= max_hashes_) hashes_.clear();
   hashes_.emplace(key, s);
   return s;
 }
@@ -588,7 +593,7 @@ void EdrCollector::handle(const edr::Record& r, std::int64_t wall_ms, Sink& sink
       p.ppid = r.ppid;
       p.uid = r.uid;
       p.seen = wall_ms;
-      if (procs_.size() >= L::kMaxProcs) prune(wall_ms);
+      if (procs_.size() >= max_procs_) prune(wall_ms);
       const Proc* pp = proc(r.ppid, wall_ms);
       const std::string parent = pp ? pp->path : std::string();
       const std::string path = p.path, args = p.args;

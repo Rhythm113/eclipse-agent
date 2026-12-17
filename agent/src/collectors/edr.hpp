@@ -137,6 +137,10 @@ class EdrCollector : public Collector {
 
   std::map<std::uint32_t, Proc> procs_;
   std::map<HashKey, std::string> hashes_;
+  /* Cache sizes from the host profile (Phase 26c), at most kMaxProcs and
+     kMaxHashes. */
+  std::size_t max_procs_ = edr_limits::kMaxProcs;
+  std::size_t max_hashes_ = edr_limits::kMaxHashes;
   std::map<std::uint32_t, std::string> users_;
   std::map<std::string, std::int64_t> alerted_;
   std::int64_t minute_ = 0;

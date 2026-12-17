@@ -281,6 +281,8 @@ Result run_input(const std::vector<std::string>& argv, const std::string& input,
 
 void cancel_all() { g_cancel.store(true); }
 
+void reset_cancel() { g_cancel.store(false); }
+
 pid_t spawn_piped(const std::vector<std::string>& argv, int& read_fd, std::string& err) {
   return start(argv, read_fd, err);
 }

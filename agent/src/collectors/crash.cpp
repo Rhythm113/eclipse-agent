@@ -13,7 +13,6 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
-#include <regex>
 
 #include "core/fsutil.hpp"
 #include "core/log.hpp"
@@ -25,7 +24,6 @@ namespace {
 
 using nlohmann::json;
 
-constexpr std::size_t kMaxBuffer = 4u << 20;
 constexpr std::size_t kMaxMessage = 2048;
 constexpr std::int64_t kMinuteMs = 60000;
 constexpr int kMaxEventsPerMinute = 120;
@@ -305,20 +303,30 @@ bool parse_kmsg_record(std::string_view rec, KmsgRecord& out) {
   return true;
 }
 
-CrashCollector::CrashCollector(CrashOptions opt, StateStore* state) : opt_(std::move(opt)), state_(state) {}
+bool crash_candidate(std::string_view msg) {
+  static constexpr std::string_view kWords[] = {
+      "segfault at ", "general protection", "traps: ", "stack smashing detected", "buffer overflow detected",
+      "free()", "malloc", "realloc()", "munmap_chunk", "corrupted ", "double free", "tcache", "Error in ",
+      "dumped core", "called for pid", "code=dumped", "code=killed", "KASAN", "KFENCE", "UBSAN", "Oops", "BUG",
+      "stack-protector", "detected buffer overflow", "field-spanning write"};
+  for (auto w : kWords) {
+    if (has(msg, w)) return true;
+  }
+  return false;
+}
+
+CrashCollector::CrashCollector(CrashOptions opt, StateStore* state, journal::Feed* feed)
+    : opt_(std::move(opt)), state_(state), feed_(feed) {}
 
 CrashCollector::~CrashCollector() {
   if (kmsg_fd_ >= 0) ::close(kmsg_fd_);
 }
 
-int CrashCollector::fd() const {
-  if (child_) return child_->fd();
-  return kmsg_fd_;
-}
+int CrashCollector::fd() const { return kmsg_fd_; }
 
 void CrashCollector::choose_source() {
   last_choose_ = mono_now_ms();
-  const bool journal_ok = ::access("/usr/bin/journalctl", X_OK) == 0 && fs::exists("/run/systemd/journal/socket");
+  const bool journal_ok = feed_ && feed_->available();
   const bool kmsg_ok = ::access("/dev/kmsg", R_OK) == 0;
   std::string next = "none";
   if (opt_.source == "journal") next = journal_ok ? "journal" : "none";
@@ -327,38 +335,13 @@ void CrashCollector::choose_source() {
   else if (kmsg_ok) next = "kmsg";
   if (next != source_) {
     log::info("crash collector source: ", next);
-    child_.reset();
+    if (feed_ && next != "journal") feed_->unsubscribe(journal::Feed::Who::Crash);
     if (kmsg_fd_ >= 0) {
       ::close(kmsg_fd_);
       kmsg_fd_ = -1;
     }
-    if (next == "journal") {
-      auto v = proc::run({"/usr/bin/journalctl", "--version"}, 5000, 4096);
-      grep_ = v.exit_code == 0 && has(v.out, "+PCRE2");
-    }
   }
   source_ = next;
-}
-
-void CrashCollector::start_journal() {
-  static const std::regex kCursor("^[A-Za-z0-9=;_-]{1,512}$");
-  std::vector<std::string> argv = {"/usr/bin/journalctl", "-f", "-q", "-o", "json", "--no-pager", kCrashJournalFields};
-  std::string cursor;
-  if (state_) {
-    auto c = state_->get("crash_journal_cursor");
-    if (c.is_string()) cursor = c.get<std::string>();
-  }
-  if (!cursor.empty() && std::regex_match(cursor, kCursor)) argv.push_back("--after-cursor=" + cursor);
-  else argv.push_back("--lines=0");
-  if (grep_) argv.push_back(std::string("--grep=") + kCrashGrep);
-  std::string err;
-  child_ = proc::Child::spawn(argv, err);
-  buf_.clear();
-  if (!child_) {
-    log::warn("crash collector: cannot start journalctl: ", err);
-    restart_at_ = mono_now_ms() + backoff_ms_;
-    backoff_ms_ = std::min<std::int64_t>(backoff_ms_ * 2, 60000);
-  }
 }
 
 void CrashCollector::open_kmsg() {
@@ -443,10 +426,10 @@ void CrashCollector::emit(Event e, Sink& sink) {
 void CrashCollector::handle_journal_line(std::string_view line, Sink& sink) {
   auto j = json::parse(line, nullptr, false);
   if (j.is_discarded() || !j.is_object()) return;
-  if (state_ && j.contains("__CURSOR") && j["__CURSOR"].is_string()) {
-    auto c = j["__CURSOR"].get<std::string>();
-    if (c.size() <= 512) state_->set("crash_journal_cursor", c);
-  }
+  handle_journal_entry(j, sink);
+}
+
+void CrashCollector::handle_journal_entry(const json& j, Sink& sink) {
   std::string msg = j.contains("MESSAGE") ? field_string(j["MESSAGE"]) : std::string();
   if (msg.empty()) return;
   CrashContext ctx;
@@ -474,29 +457,7 @@ void CrashCollector::handle_journal_line(std::string_view line, Sink& sink) {
 
 void CrashCollector::on_readable(std::int64_t wall_ms, Sink& sink) {
   (void)wall_ms;
-  if (kmsg_fd_ >= 0) {
-    read_kmsg(sink);
-    return;
-  }
-  if (!child_) return;
-  const bool alive = child_->read_some(buf_, kMaxBuffer);
-  std::size_t pos = 0;
-  while (true) {
-    auto nl = buf_.find('\n', pos);
-    if (nl == std::string::npos) break;
-    handle_journal_line(std::string_view(buf_).substr(pos, nl - pos), sink);
-    pos = nl + 1;
-  }
-  buf_.erase(0, pos);
-  if (buf_.size() >= kMaxBuffer) buf_.clear();
-  if (!alive) {
-    child_.reset();
-    log::warn("crash collector: journalctl exited, restarting in ", backoff_ms_ / 1000, " s");
-    restart_at_ = mono_now_ms() + backoff_ms_;
-    backoff_ms_ = std::min<std::int64_t>(backoff_ms_ * 2, 60000);
-  } else {
-    backoff_ms_ = 5000;
-  }
+  if (kmsg_fd_ >= 0) read_kmsg(sink);
 }
 
 void CrashCollector::tick(std::int64_t wall_ms, Sink& sink) {
@@ -504,7 +465,15 @@ void CrashCollector::tick(std::int64_t wall_ms, Sink& sink) {
   if (!opt_.enabled) return;
   const auto now = mono_now_ms();
   if (last_choose_ == 0 || (source_ == "none" && now - last_choose_ >= kMinuteMs)) choose_source();
-  if (source_ == "journal" && !child_ && now >= restart_at_) start_journal();
+  if (source_ == "journal" && feed_ && !feed_->subscribed(journal::Feed::Who::Crash)) {
+    feed_->subscribe(
+        journal::Feed::Who::Crash,
+        [](const json& e) {
+          auto it = e.find("MESSAGE");
+          return it != e.end() && it->is_string() && crash_candidate(it->get_ref<const std::string&>());
+        },
+        [this](const json& e, Sink& s) { handle_journal_entry(e, s); });
+  }
   if (source_ == "kmsg" && kmsg_fd_ < 0 && now >= restart_at_) open_kmsg();
   roll_window(sink); /* reports suppressed events even when no new crash comes */
 }

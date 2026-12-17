@@ -68,6 +68,10 @@ logs 5 $'Inst openssl [3.0.13-0ubuntu3.4] (3.0.13-0ubuntu3.5 Ubuntu:24.04/noble-
 logs 6 '<?php @eval(base64_decode($_POST["x"])); system($_GET["c"]); ?>' webshell
 logs 6 $'session.gc_maxlifetime = 1440\n' php-ini
 { sel 7; head -c 768 /var/run/utmp 2>/dev/null || true; } | seed fuzz_logs utmp
+logs 8 '{"MESSAGE":"Failed password for root from 203.0.113.9 port 4000 ssh2","SYSLOG_IDENTIFIER":"sshd","PRIORITY":"6","_PID":"77","__REALTIME_TIMESTAMP":"1700000000123456"}' journal-ssh
+logs 8 '{"MESSAGE":[42,42,42,32,115,116,97,99,107,32,115,109,97,115,104,105,110,103,32,100,101,116,101,99,116,101,100],"PRIORITY":"2","_UID":"0","_TRANSPORT":"stdout","_SYSTEMD_UNIT":"x.service"}' journal-crash
+logs 8 '{"MESSAGE":"disk almost full","PRIORITY":"3","SYSLOG_FACILITY":"3","SYSLOG_IDENTIFIER":"monitor","COREDUMP_SIGNAL":"11"}' journal-syslog
+logs 8 'user-1000.journal' journal-name
 
 copy_proc 0 /proc/stat stat
 copy_proc 1 /proc/meminfo meminfo

@@ -45,6 +45,8 @@ Result run_input(const std::vector<std::string>& argv, const std::string& input,
 /* Kills running children and makes later run() calls fail at once. Used
    at shutdown so a slow apt-get cannot hold the agent up. */
 void cancel_all();
+/* Undoes cancel_all; for tests that stop a collector hub. */
+void reset_cancel();
 
 /* Starts argv[0] (an absolute path) with the same fixed environment as
    run(), stdin from /dev/null and stdout and stderr appended to out_path

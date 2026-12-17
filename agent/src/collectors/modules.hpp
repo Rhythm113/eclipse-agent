@@ -59,6 +59,7 @@ class ModulesCollector : public Collector {
   ~ModulesCollector() override;
   const char* name() const override { return "kernel_modules"; }
   std::int64_t interval_ms() const override { return opt_.interval_sec * 1000LL; }
+  bool stretchable() const override { return true; }
   void tick(std::int64_t wall_ms, Sink& sink) override;
   int fd() const override { return mcast_fd_; }
   void on_readable(std::int64_t wall_ms, Sink& sink) override;

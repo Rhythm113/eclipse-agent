@@ -527,15 +527,20 @@ TEST_CASE("privsep: the run table takes the collectors' programs only (D314)") {
   std::string why;
   using V = std::vector<std::string>;
   CHECK(run_allowed(V{"/usr/bin/journalctl", "--version"}, why));
-  CHECK(run_allowed(V{"/usr/bin/journalctl", "-f", "-q", "-o", "json", "--no-pager", collectors::kSshJournalFields,
-                      "--lines=0", "SYSLOG_IDENTIFIER=sshd", "SYSLOG_IDENTIFIER=sshd-session"},
+  /* Phase 26a: one follower, the union of the fields, then the cursor. */
+  CHECK(run_allowed(
+      V{"/usr/bin/journalctl", "-f", "-q", "-o", "json", "--no-pager", collectors::journal::kFields, "--lines=0"}, why));
+  CHECK(run_allowed(V{"/usr/bin/journalctl", "-f", "-q", "-o", "json", "--no-pager", collectors::journal::kFields,
+                      "--after-cursor=s=ab12;i=3f"},
                     why));
-  CHECK(run_allowed(V{"/usr/bin/journalctl", "-f", "-q", "-o", "json", "--no-pager", collectors::kCrashJournalFields,
-                      "--after-cursor=s=ab12;i=3f", std::string("--grep=") + collectors::kCrashGrep},
-                    why));
-  CHECK(run_allowed(V{"/usr/bin/journalctl", "-f", "-q", "-o", "json", "--no-pager", collectors::kSyslogJournalFields,
-                      "--priority=4", "--lines=0"},
-                    why));
+  /* The three followers of stage 3 are gone. */
+  CHECK(!run_allowed(V{"/usr/bin/journalctl", "-f", "-q", "-o", "json", "--no-pager",
+                       "--output-fields=MESSAGE,SYSLOG_IDENTIFIER,_PID", "--lines=0", "SYSLOG_IDENTIFIER=sshd",
+                       "SYSLOG_IDENTIFIER=sshd-session"},
+                     why));
+  CHECK(!run_allowed(V{"/usr/bin/journalctl", "-f", "-q", "-o", "json", "--no-pager", collectors::journal::kFields,
+                       "--lines=0", "SYSLOG_IDENTIFIER=sshd"},
+                     why));
   CHECK(run_allowed(V{"/usr/bin/apt-get", "-s", "-q", "-o", "Debug::NoLocking=1", "-o", "Dir::Cache::pkgcache=", "-o",
                       "Dir::Cache::srcpkgcache=", "dist-upgrade"},
                     why));
@@ -546,8 +551,8 @@ TEST_CASE("privsep: the run table takes the collectors' programs only (D314)") {
      a metacharacter, a device outside /dev, a journal without -f. */
   CHECK(!run_allowed(V{"/bin/sh", "-c", "id"}, why));
   CHECK(!run_allowed(V{"/usr/bin/apt-get", "install", "nmap"}, why));
-  CHECK(!run_allowed(V{"/usr/bin/journalctl", "-f", "-q", "-o", "json", "--no-pager", collectors::kSshJournalFields,
-                       "--after-cursor=x$(id)", "SYSLOG_IDENTIFIER=sshd", "SYSLOG_IDENTIFIER=sshd-session"},
+  CHECK(!run_allowed(V{"/usr/bin/journalctl", "-f", "-q", "-o", "json", "--no-pager", collectors::journal::kFields,
+                       "--after-cursor=x$(id)"},
                      why));
   CHECK(!run_allowed(V{"/usr/bin/journalctl", "--rotate"}, why));
   CHECK(!run_allowed(V{"/usr/sbin/smartctl", "-j", "-a", "-n", "standby", "-d", "sat", "/etc/shadow"}, why));

@@ -71,6 +71,7 @@ class MemsecCollector : public Collector {
   MemsecCollector(MemsecOptions opt, StateStore* state, std::string root = "");
   const char* name() const override { return "memsec"; }
   std::int64_t interval_ms() const override { return static_cast<std::int64_t>(opt_.interval_sec) * 1000; }
+  bool stretchable() const override { return true; }
   std::int64_t first_delay_ms() const override { return 15000; }
   void tick(std::int64_t wall_ms, Sink& sink) override;
 
@@ -110,6 +111,21 @@ class MemsecCollector : public Collector {
   std::string root_;
   std::map<Key, Cached> cache_;
   std::uint64_t scan_ = 0;
+  /* Phase 26b: what a scan learned of each process, kept while its start
+     time and name stay the same, so the next scan asks the broker only
+     about new processes (exe and fd links of other users go through it).
+     The listening sockets a process holds are reused while the host's
+     set of listening sockets is unchanged. */
+  struct PidSeen {
+    std::uint64_t start = 0;
+    std::string comm;
+    Key key{};
+    std::string path;
+    bool socks_known = false;
+    std::vector<std::uint64_t> listen_inodes;
+  };
+  std::map<int, PidSeen> pid_seen_;
+  std::string listen_sig_;
   std::string last_sig_;
 };
 

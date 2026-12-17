@@ -56,10 +56,16 @@ struct SinkStats {
 
 class Sink {
  public:
+  /* The largest limits (profile full); set_limits lowers them for the
+     host profile (Phase 26c, D349). */
   static constexpr std::size_t kMaxSamples = 50000;
   static constexpr std::size_t kMaxEvents = 10000;
-  /* Room kept for events of severity 6 and above (D159). */
+  /* Room kept for events of severity 6 and above (D159): a fifth. */
   static constexpr std::size_t kReserve = kMaxEvents / 5;
+
+  void set_limits(std::size_t max_events, std::size_t max_samples);
+  std::size_t max_events() const;
+  std::size_t reserve() const { return max_events() / 5; }
   static constexpr std::size_t kMaxSummaryKeys = 4096;
 
   /* Under load (load::level()) samples are thinned per name: every 2nd at
@@ -94,6 +100,8 @@ class Sink {
 
  private:
   mutable std::mutex mu_;
+  std::size_t max_events_ = kMaxEvents;
+  std::size_t max_samples_ = kMaxSamples;
   std::vector<Sample> samples_;
   std::vector<Event> events_;
   std::map<std::string, nlohmann::json> sections_;
@@ -130,6 +138,11 @@ class Collector {
   virtual std::int64_t first_delay_ms() const { return 0; }
   virtual void tick(std::int64_t wall_ms, Sink& sink) = 0;
 
+  /* Periodic collectors whose interval may stretch on small hosts and
+     under load (Phase 26d): the hub multiplies their interval by its
+     stretch factor. Real-time sources and detections keep theirs. */
+  virtual bool stretchable() const { return false; }
+
   /* Real-time sources: a descriptor to wait on, or -1. on_readable runs on
      the collector's thread when it becomes readable. */
   virtual int fd() const { return -1; }
@@ -151,6 +164,10 @@ class Hub {
   void add(std::unique_ptr<Collector> c, Lane lane);
   void start();
   void stop();
+  /* The stretch factor in percent (100: none) for stretchable collectors
+     (Phase 26d): the host profile and the load level set it. */
+  void set_stretch(int percent);
+  int stretch() const { return stretch_.load(); }
 
  private:
   struct Entry {
@@ -159,11 +176,16 @@ class Hub {
     int failures = 0;
   };
   void loop(std::vector<Entry>& entries);
+  std::int64_t interval_of(const Entry& e) const;
 
   Sink& sink_;
   std::vector<Entry> fast_, slow_, web_, db_, scripts_, edr_, memf_;
   std::thread fast_thread_, slow_thread_, web_thread_, db_thread_, scripts_thread_, edr_thread_, memf_thread_;
   std::atomic<bool> stop_{false};
+  /* Readable once stop() ran: the lanes sleep until their next tick
+     instead of waking every 500 ms to look at stop_ (Phase 26b). */
+  int stop_fd_ = -1;
+  std::atomic<int> stretch_{100};
 };
 
 /* Helpers shared by the collectors. */

@@ -16,7 +16,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <regex>
 
 #include "core/fsutil.hpp"
 #include "core/log.hpp"
@@ -27,7 +26,6 @@ namespace {
 
 using nlohmann::json;
 
-constexpr std::size_t kMaxBuffer = 4u << 20;
 constexpr std::size_t kAuthLogChunk = 1u << 20;
 constexpr std::int64_t kMinuteMs = 60000;
 constexpr std::size_t kRecentLogins = 20;
@@ -182,20 +180,6 @@ bool parse_classic(std::string_view s, std::int64_t now_ms, std::int64_t& ts) {
   }
   ts = static_cast<std::int64_t>(t) * 1000;
   return true;
-}
-
-std::string field_string(const json& j) {
-  if (j.is_string()) return j.get<std::string>();
-  if (j.is_array()) {
-    /* journald sends non UTF-8 messages as a byte array. */
-    std::string out;
-    for (const auto& b : j) {
-      if (b.is_number_unsigned() || b.is_number_integer()) out.push_back(static_cast<char>(b.get<int>() & 0xff));
-      if (out.size() >= 8192) break;
-    }
-    return out;
-  }
-  return {};
 }
 
 }
@@ -393,8 +377,9 @@ std::vector<UtmpEntry> parse_utmp(std::string_view bytes) {
   return out;
 }
 
-SshCollector::SshCollector(SshOptions opt, StateStore* state, std::string utmp, std::string wtmp)
-    : opt_(std::move(opt)), state_(state), utmp_(std::move(utmp)), wtmp_(std::move(wtmp)) {}
+SshCollector::SshCollector(SshOptions opt, StateStore* state, journal::Feed* feed, std::string utmp,
+                           std::string wtmp)
+    : opt_(std::move(opt)), state_(state), feed_(feed), utmp_(std::move(utmp)), wtmp_(std::move(wtmp)) {}
 
 std::string pick_auth_log(const std::string& configured, const std::string& root) {
   if (fs::exists(root + configured)) return root + configured;
@@ -407,7 +392,7 @@ std::string pick_auth_log(const std::string& configured, const std::string& root
 
 void SshCollector::choose_source() {
   last_choose_ = mono_now_ms();
-  const bool journal_ok = ::access("/usr/bin/journalctl", X_OK) == 0 && fs::exists("/run/systemd/journal/socket");
+  const bool journal_ok = feed_ && feed_->available();
   auth_path_ = pick_auth_log(opt_.auth_log);
   const bool authlog_ok = !auth_path_.empty();
   std::string next = "none";
@@ -419,65 +404,27 @@ void SshCollector::choose_source() {
   source_ = next;
 }
 
-void SshCollector::start_journal() {
-  static const std::regex kCursor("^[A-Za-z0-9=;_-]{1,512}$");
-  std::vector<std::string> argv = {"/usr/bin/journalctl", "-f", "-q", "-o", "json", "--no-pager", kSshJournalFields};
-  std::string cursor;
-  if (state_) {
-    auto c = state_->get("ssh_journal_cursor");
-    if (c.is_string()) cursor = c.get<std::string>();
-  }
-  if (!cursor.empty() && std::regex_match(cursor, kCursor)) argv.push_back("--after-cursor=" + cursor);
-  else argv.push_back("--lines=0");
-  argv.push_back("SYSLOG_IDENTIFIER=sshd");
-  argv.push_back("SYSLOG_IDENTIFIER=sshd-session");
-  std::string err;
-  child_ = proc::Child::spawn(argv, err);
-  buf_.clear();
-  if (!child_) {
-    log::warn("ssh collector: cannot start journalctl: ", err);
-    restart_at_ = mono_now_ms() + backoff_ms_;
-    backoff_ms_ = std::min<std::int64_t>(backoff_ms_ * 2, 60000);
-  }
-}
-
-void SshCollector::on_readable(std::int64_t wall_ms, Sink& sink) {
-  (void)wall_ms;
-  if (!child_) return;
-  const bool alive = child_->read_some(buf_, kMaxBuffer);
-  std::size_t pos = 0;
-  while (true) {
-    auto nl = buf_.find('\n', pos);
-    if (nl == std::string::npos) break;
-    handle_journal_line(std::string_view(buf_).substr(pos, nl - pos), sink);
-    pos = nl + 1;
-  }
-  buf_.erase(0, pos);
-  if (buf_.size() >= kMaxBuffer) buf_.clear();
-  if (!alive) {
-    child_.reset();
-    log::warn("ssh collector: journalctl exited, restarting in ", backoff_ms_ / 1000, " s");
-    restart_at_ = mono_now_ms() + backoff_ms_;
-    backoff_ms_ = std::min<std::int64_t>(backoff_ms_ * 2, 60000);
-  } else {
-    backoff_ms_ = 5000;
-  }
+bool SshCollector::journal_wants(const json& entry) {
+  auto it = entry.find("SYSLOG_IDENTIFIER");
+  if (it == entry.end() || !it->is_string()) return false;
+  const auto& id = it->get_ref<const std::string&>();
+  return id == "sshd" || id == "sshd-session";
 }
 
 void SshCollector::handle_journal_line(std::string_view line, Sink& sink) {
   auto j = json::parse(line, nullptr, false);
   if (j.is_discarded() || !j.is_object()) return;
-  std::string msg = j.contains("MESSAGE") ? field_string(j["MESSAGE"]) : std::string();
+  handle_journal_entry(j, sink);
+}
+
+void SshCollector::handle_journal_entry(const json& j, Sink& sink) {
+  std::string msg = journal::field_of(j, "MESSAGE");
   std::int64_t ts = wall_now_ms();
-  if (j.contains("__REALTIME_TIMESTAMP") && j["__REALTIME_TIMESTAMP"].is_string()) {
+  if (auto it = j.find("__REALTIME_TIMESTAMP"); it != j.end() && it->is_string()) {
     std::int64_t us = 0;
-    if (parse_i64(j["__REALTIME_TIMESTAMP"].get<std::string>(), us)) ts = us / 1000;
+    if (parse_i64(it->get<std::string>(), us)) ts = us / 1000;
   }
   if (!msg.empty()) handle_message(msg, ts, msg, sink);
-  if (state_ && j.contains("__CURSOR") && j["__CURSOR"].is_string()) {
-    auto c = j["__CURSOR"].get<std::string>();
-    if (c.size() <= 512) state_->set("ssh_journal_cursor", c);
-  }
 }
 
 void SshCollector::tail_auth_log(Sink& sink) {
@@ -571,11 +518,15 @@ void SshCollector::tick(std::int64_t wall_ms, Sink& sink) {
   if (!opt_.enabled) return;
   if (last_choose_ == 0 || (source_ == "none" && now - last_choose_ >= kMinuteMs)) choose_source();
 
-  if (source_ == "journal") {
-    if (!child_ && now >= restart_at_) start_journal();
-  } else if (source_ == "auth.log") {
-    tail_auth_log(sink);
+  if (feed_) {
+    if (source_ == "journal" && !feed_->subscribed(journal::Feed::Who::Ssh)) {
+      feed_->subscribe(journal::Feed::Who::Ssh, journal_wants,
+                       [this](const json& e, Sink& s) { handle_journal_entry(e, s); });
+    } else if (source_ != "journal" && feed_->subscribed(journal::Feed::Who::Ssh)) {
+      feed_->unsubscribe(journal::Feed::Who::Ssh);
+    }
   }
+  if (source_ == "auth.log") tail_auth_log(sink);
 
   if (last_minute_ == 0 || now - last_minute_ >= kMinuteMs) {
     last_minute_ = now;

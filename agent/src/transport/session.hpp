@@ -108,7 +108,10 @@ class Session {
   void link_lost();
   void send_hello_info();
   void write_status();
+  /* Wakes the loop from another thread (Phase 26b). */
+  void wake();
   nlohmann::json privsep_info() const;
+  nlohmann::json privsep_info_now() const;
 
   /* Signed commands. */
   void reject_command(const std::string& id, const std::string& name, privsep::Verdict v);
@@ -175,6 +178,13 @@ class Session {
   std::string net_error_;
   std::string server_version_;
   std::string status_written_;
+  std::string link_written_; /* the link state the status file last showed */
+  std::string status_core_;  /* the status file without its counters */
+  int wake_fd_ = -1;          /* eventfd: collect's thread wakes the loop */
+  std::pair<pid_t, pid_t> child_pids_{-1, -1}; /* collect and bpf, as the status file last saw them */
+  std::int64_t status_at_ = 0;
+  mutable nlohmann::json info_cache_;
+  mutable std::int64_t info_at_ = 0;
 
   /* D282, D283: the pinned command key and the ids already run. */
   privsep::KeyStore keys_;

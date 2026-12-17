@@ -2,9 +2,10 @@
  * Eclipse - Security Operations Center
  * Author: Rhythm113
  *
- * Syslog forwarding (Phase 20, D89). Follows the host's own journal (a
- * "journalctl -f -o json" child, cursor persisted) or, where there is no
- * journald, tails /var/log/syslog or /var/log/messages, and sends each
+ * Syslog forwarding (Phase 20, D89). Follows the host's own journal
+ * (through the shared journal Feed, Phase 26a, cursor persisted) or, where
+ * there is no journald, tails /var/log/syslog or /var/log/messages, and
+ * sends each
  * message that passes the filters as a syslog.<priority> event:
  *
  *   syslog.emerg | alert | crit | err | warning | notice | info | debug
@@ -36,15 +37,11 @@
 #include <nlohmann/json.hpp>
 
 #include "collectors/collector.hpp"
+#include "collectors/journal.hpp"
 #include "core/config.hpp"
-#include "core/process.hpp"
 #include "core/state.hpp"
 
 namespace eclipse::collectors {
-
-/* journalctl's field list; the broker's run table matches it (D314). */
-inline constexpr const char* kSyslogJournalFields =
-    "--output-fields=MESSAGE,PRIORITY,SYSLOG_FACILITY,SYSLOG_IDENTIFIER,_PID,_COMM,_UID,_TRANSPORT,_SYSTEMD_UNIT";
 
 constexpr std::size_t kSyslogMaxMessage = 2048;
 
@@ -121,40 +118,44 @@ Event syslog_event(const SyslogRecord& r);
 
 class SyslogCollector : public Collector {
  public:
-  SyslogCollector(std::shared_ptr<SyslogControl> control, SyslogOptions opt, bool crashes_on, StateStore* state);
+  /* feed: the shared journal reader; without one the journal is not a
+     source (tests). */
+  SyslogCollector(std::shared_ptr<SyslogControl> control, SyslogOptions opt, bool crashes_on, StateStore* state,
+                  journal::Feed* feed = nullptr);
   ~SyslogCollector() override = default;
   const char* name() const override { return "syslog"; }
-  std::int64_t interval_ms() const override { return 1000; }
+  /* Only a file tail needs a tick every second (Phase 26b). */
+  std::int64_t interval_ms() const override { return source_ == "file" ? 1000 : 5000; }
   void tick(std::int64_t wall_ms, Sink& sink) override;
-  int fd() const override { return child_ ? child_->fd() : -1; }
-  void on_readable(std::int64_t wall_ms, Sink& sink) override;
 
   /* Both sources end here. Public for tests. */
   void handle(SyslogRecord r, Sink& sink);
+  /* One journal entry as the Feed hands it over, or one "journalctl -o
+     json" line. */
+  void handle_journal_entry(const nlohmann::json& j, Sink& sink);
   void handle_journal_line(std::string_view line, Sink& sink);
+  /* The Feed's pre-filter: a PRIORITY at or above the lowest one sent
+     (journalctl's --priority before Phase 26a). */
+  bool journal_wants(const nlohmann::json& entry) const;
   /* Ends the current minute: the suppressed event and the inventory
      section. Public for tests. */
   void report(std::int64_t wall_ms, Sink& sink);
 
  private:
   void choose_source();
-  void start_journal();
-  void stop_journal();
+  void follow_journal(bool on);
   void tail_file(Sink& sink);
 
   std::shared_ptr<SyslogControl> control_;
   SyslogOptions opt_;
   bool crashes_on_;
   StateStore* state_;
+  journal::Feed* feed_;
   SyslogSettings s_;
   std::uint64_t gen_ = 0;
   std::string source_ = "none";
   std::string file_;
 
-  std::unique_ptr<proc::Child> child_;
-  std::string buf_;
-  std::int64_t restart_at_ = 0;
-  std::int64_t backoff_ms_ = 5000;
   std::int64_t last_choose_ = 0;
 
   std::int64_t last_minute_ = 0;

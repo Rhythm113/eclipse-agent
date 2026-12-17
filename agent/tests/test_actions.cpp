@@ -197,7 +197,7 @@ TEST_CASE("actions: blocks through a stand-in nft") {
   CHECK_EQ(b.backend(), std::string("nftables"));
   std::string err;
   auto r = b.add({{"address", "203.0.113.9"}, {"minutes", 10}, {"by", "admin"}}, {}, now, err);
-  CHECK(err.empty());
+  CHECK_EQ(err, std::string());
   CHECK_EQ(r["via"].get<std::string>(), std::string("nftables"));
   CHECK_EQ(r["until"].get<std::int64_t>(), now + 600000);
   auto script = fs::read_file(dir + "/nft.in");

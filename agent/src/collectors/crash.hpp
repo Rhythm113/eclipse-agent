@@ -44,23 +44,16 @@
 #include <nlohmann/json.hpp>
 
 #include "collectors/collector.hpp"
+#include "collectors/journal.hpp"
 #include "core/config.hpp"
-#include "core/process.hpp"
 #include "core/state.hpp"
 
 namespace eclipse::collectors {
 
-/* journalctl's field list and --grep pattern: lines worth a look (upper
-   case letters keep --grep case sensitive). The broker's run table
-   matches them (D314). */
-inline constexpr const char* kCrashJournalFields =
-    "--output-fields=MESSAGE,SYSLOG_IDENTIFIER,_PID,_UID,_COMM,_EXE,_SYSTEMD_UNIT,_TRANSPORT,"
-    "COREDUMP_PID,COREDUMP_UID,COREDUMP_SIGNAL,COREDUMP_SIGNAL_NAME,COREDUMP_EXE,COREDUMP_COMM,COREDUMP_UNIT";
-inline constexpr const char* kCrashGrep =
-    "segfault at |general protection|traps: |stack smashing detected|buffer overflow detected|"
-    "free\\(\\)|malloc|realloc\\(\\)|munmap_chunk|corrupted |double free|tcache|Error in |"
-    "dumped core|called for pid|code=dumped|code=killed|KASAN|KFENCE|UBSAN|Oops|BUG|"
-    "stack-protector|detected buffer overflow|field-spanning write";
+/* Journal messages worth a look: one of these words, case sensitive. It
+   is the journal Feed's pre-filter (Phase 26a) and was journalctl's
+   --grep before; parse_crash_message decides. */
+bool crash_candidate(std::string_view msg);
 
 /* What is known about the sender of a message. */
 struct CrashContext {
@@ -95,20 +88,24 @@ bool parse_kmsg_record(std::string_view rec, KmsgRecord& out);
 
 class CrashCollector : public Collector {
  public:
-  CrashCollector(CrashOptions opt, StateStore* state);
+  /* feed: the shared journal reader; without one the journal is not a
+     source (tests). */
+  CrashCollector(CrashOptions opt, StateStore* state, journal::Feed* feed = nullptr);
   ~CrashCollector() override;
   const char* name() const override { return "crashes"; }
-  std::int64_t interval_ms() const override { return 1000; }
+  /* Both sources wake it through the Feed or /dev/kmsg (Phase 26b). */
+  std::int64_t interval_ms() const override { return 5000; }
   void tick(std::int64_t wall_ms, Sink& sink) override;
   int fd() const override;
   void on_readable(std::int64_t wall_ms, Sink& sink) override;
 
-  /* Handles one journal JSON line. Public for tests. */
+  /* Handles one journal entry, or one "journalctl -o json" line. Public
+     for tests. */
+  void handle_journal_entry(const nlohmann::json& j, Sink& sink);
   void handle_journal_line(std::string_view line, Sink& sink);
 
  private:
   void choose_source();
-  void start_journal();
   void open_kmsg();
   void read_kmsg(Sink& sink);
   void emit(Event e, Sink& sink);
@@ -116,10 +113,8 @@ class CrashCollector : public Collector {
 
   CrashOptions opt_;
   StateStore* state_;
+  journal::Feed* feed_;
   std::string source_ = "none";
-  std::unique_ptr<proc::Child> child_;
-  std::string buf_;
-  bool grep_ = false;
   int kmsg_fd_ = -1;
   std::string boot_id_;
   std::uint64_t kmsg_last_seq_ = 0;

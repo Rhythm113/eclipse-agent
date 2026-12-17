@@ -47,6 +47,9 @@ struct Account {
 /* The user from /etc/passwd (not NSS, so static builds need nothing). */
 std::optional<Account> find_account(const std::string& name);
 
+/* The gid of a group from /etc/group, the same way. */
+std::optional<gid_t> find_group(const std::string& name);
+
 /* A system user with its own group and no login: useradd, else busybox
    addgroup and adduser. True when the user exists afterwards. */
 bool create_system_user(const std::string& name, const std::string& comment);
@@ -72,6 +75,10 @@ struct SpawnSpec {
   /* The collect child (D312): it watches the host, so it keeps the host's
      mount, PID and network namespaces and gets only new IPC and UTS. */
   bool host_view = false;
+  /* Supplementary groups after the user change (the collect child gets
+     systemd-journal to read the journal files, Phase 26a, D348); empty:
+     none. */
+  std::vector<gid_t> groups;
 };
 
 struct Child {

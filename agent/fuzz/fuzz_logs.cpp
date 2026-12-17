@@ -4,17 +4,22 @@
  *
  * Fuzz target for the line oriented log parsers: syslog and sshd lines,
  * web access and error logs (the request line is remote input), audit
- * records, apt history, and the web shell content scan. The first byte
- * picks the parser.
+ * records, apt history, the web shell content scan, and (Phase 26a) one
+ * journal entry through the shared reader's pre-filters to the ssh, crash
+ * and syslog handlers. The first byte picks the parser.
  */
 
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <string>
 
+#include "collectors/crash.hpp"
+#include "collectors/journal.hpp"
 #include "collectors/modules.hpp"
 #include "collectors/ssh.hpp"
+#include "collectors/syslog.hpp"
 #include "collectors/updates.hpp"
 #include "collectors/web.hpp"
 #include "fuzz.hpp"
@@ -22,7 +27,7 @@
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
   using namespace eclipse::collectors;
   eclipse::fuzz::Input in(data, size);
-  const auto which = in.u8() % 8;
+  const auto which = in.u8() % 9;
   const std::string text = eclipse::fuzz::own(in.rest());
   const std::int64_t now = 1762800000000;
 
@@ -79,6 +84,35 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
       std::string ext;
       (void)watched_extension(text, ext);
       (void)parse_gc_maxlifetime(text);
+      break;
+    }
+    case 8: {
+      /* Phase 26a: one journal entry through the shared reader's
+         pre-filters to the ssh, crash and syslog handlers, and the
+         journal folder's file names. */
+      (void)journal::active_name(text);
+      Sink sink;
+      eclipse::StateStore state("");
+      journal::Feed feed(&state, false);
+      eclipse::SshOptions so;
+      SshCollector ssh(so, nullptr);
+      eclipse::CrashOptions co;
+      CrashCollector crash(co, nullptr);
+      auto control = std::make_shared<SyslogControl>("");
+      eclipse::SyslogOptions yo;
+      control->load(yo);
+      SyslogCollector sys(control, yo, true, nullptr);
+      feed.subscribe(journal::Feed::Who::Ssh, SshCollector::journal_wants,
+                     [&](const nlohmann::json& e, Sink& s) { ssh.handle_journal_entry(e, s); });
+      feed.subscribe(
+          journal::Feed::Who::Crash,
+          [](const nlohmann::json& e) { return crash_candidate(journal::field_of(e, "MESSAGE")); },
+          [&](const nlohmann::json& e, Sink& s) { crash.handle_journal_entry(e, s); });
+      feed.subscribe(
+          journal::Feed::Who::Syslog, [&](const nlohmann::json& e) { return sys.journal_wants(e); },
+          [&](const nlohmann::json& e, Sink& s) { sys.handle_journal_entry(e, s); });
+      auto j = nlohmann::json::parse(text, nullptr, false);
+      if (j.is_object()) feed.dispatch(j, sink);
       break;
     }
     default:

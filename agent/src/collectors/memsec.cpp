@@ -356,31 +356,58 @@ void MemsecCollector::scan_binaries(std::int64_t wall_ms, Sink& sink, json& sect
     if (auto t = fs::read_file(p(std::string("/proc/net/") + proto), 16u << 20)) parse_listen_table(*t, proto, sockets);
   }
 
+  std::string listen_sig;
+  for (const auto& [ino, s] : sockets) listen_sig += std::to_string(ino) + ",";
+  const bool same_listen = listen_sig == listen_sig_;
+
   std::map<Key, Binary> bins;
+  std::map<int, PidSeen> seen;
   const pid_t self = ::getpid();
   for (const auto& name : list_dir(p("/proc"))) {
     if (!all_digits(name)) continue;
     const std::string dir = p("/proc/" + name);
     if (root_.empty() && std::to_string(self) == name) continue;
     const int pid = std::stoi(name.size() > 9 ? std::string("0") : name);
-    /* Another user's exe and fd links come from the broker in the
-       collect process (D314). */
-    const int fd = privops::proc_open(p("/proc"), pid, "exe");
-    if (fd < 0) continue; /* kernel threads, races, other namespaces */
-    struct stat st {};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-      ::close(fd);
-      continue;
+    PidSeen cur;
+    cur.start = privops::proc_start(p("/proc"), pid);
+    if (auto c = read_trim(dir + "/comm", 64)) cur.comm = *c;
+    auto old = pid_seen_.find(pid);
+    bool reuse = cur.start != 0 && old != pid_seen_.end() && old->second.start == cur.start &&
+                 old->second.comm == cur.comm && cache_.count(old->second.key) != 0;
+    if (reuse) {
+      /* The file at the path must still be the one running: an upgrade
+         that replaced it shows as "(deleted)" only after a fresh look. */
+      struct stat ps {};
+      reuse = ::stat(p(old->second.path).c_str(), &ps) == 0 && static_cast<std::uint64_t>(ps.st_ino) == old->second.key.ino &&
+              static_cast<std::uint64_t>(ps.st_dev) == old->second.key.dev;
     }
-    Key key{static_cast<std::uint64_t>(st.st_dev), static_cast<std::uint64_t>(st.st_ino),
-            static_cast<std::uint64_t>(st.st_size), static_cast<std::int64_t>(st.st_mtime)};
-    inspect(fd, key);
-    ::close(fd);
+    Key key{};
+    if (reuse) {
+      cur = old->second;
+      key = cur.key;
+      cache_[key].seen_scan = scan_;
+    } else {
+      /* Another user's exe and fd links come from the broker in the
+         collect process (D314). */
+      const int fd = privops::proc_open(p("/proc"), pid, "exe");
+      if (fd < 0) continue; /* kernel threads, races, other namespaces */
+      struct stat st {};
+      if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        continue;
+      }
+      key = Key{static_cast<std::uint64_t>(st.st_dev), static_cast<std::uint64_t>(st.st_ino),
+                static_cast<std::uint64_t>(st.st_size), static_cast<std::int64_t>(st.st_mtime)};
+      inspect(fd, key);
+      ::close(fd);
+      cur.key = key;
+      cur.path = privops::proc_link(p("/proc"), pid, "exe");
+    }
 
     auto& b = bins[key];
     if (b.path.empty()) {
       b.key = key;
-      b.path = privops::proc_link(p("/proc"), pid, "exe");
+      b.path = cur.path;
       const std::string del = " (deleted)";
       if (b.path.size() > del.size() && b.path.compare(b.path.size() - del.size(), del.size(), del) == 0) {
         b.deleted = true;
@@ -403,9 +430,12 @@ void MemsecCollector::scan_binaries(std::int64_t wall_ms, Sink& sink, json& sect
         break;
       }
     }
-    std::vector<std::pair<int, std::string>> links;
-    if (!sockets.empty() && privops::proc_fd_links(p("/proc"), pid, links)) {
-      {
+    if (!sockets.empty() && !(reuse && same_listen && cur.socks_known)) {
+      cur.listen_inodes.clear();
+      cur.socks_known = false;
+      std::vector<std::pair<int, std::string>> links;
+      if (privops::proc_fd_links(p("/proc"), pid, links)) {
+        cur.socks_known = true;
         std::size_t n = 0;
         for (const auto& link : links) {
           if (++n > kMaxFdsPerProcess) break;
@@ -413,14 +443,20 @@ void MemsecCollector::scan_binaries(std::int64_t wall_ms, Sink& sink, json& sect
           if (target.size() < 9 || target.compare(0, 8, "socket:[") != 0 || target.back() != ']') continue;
           std::uint64_t ino = 0;
           if (!parse_u64(std::string_view(target).substr(8, target.size() - 9), ino)) continue;
-          auto s = sockets.find(ino);
-          if (s == sockets.end()) continue;
-          b.listen.insert(s->second.proto + "/" + std::to_string(s->second.port));
-          if (!s->second.loopback) b.exposed = true;
+          if (sockets.count(ino)) cur.listen_inodes.push_back(ino);
         }
       }
     }
+    for (const auto ino : cur.listen_inodes) {
+      auto s = sockets.find(ino);
+      if (s == sockets.end()) continue;
+      b.listen.insert(s->second.proto + "/" + std::to_string(s->second.port));
+      if (!s->second.loopback) b.exposed = true;
+    }
+    if (seen.size() < 65536) seen.emplace(pid, std::move(cur));
   }
+  pid_seen_ = std::move(seen);
+  listen_sig_ = std::move(listen_sig);
 
   /* Forget binaries not seen for a few scans. */
   for (auto it = cache_.begin(); it != cache_.end();) {

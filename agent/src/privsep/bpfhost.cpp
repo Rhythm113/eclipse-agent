@@ -44,6 +44,14 @@ constexpr std::int64_t kStableMs = 60000;
    under this old. */
 constexpr std::int64_t kHeartbeatMs = 3000;
 constexpr std::int64_t kWatchMs = 250;
+/* Phase 26b: with no lease to renew (memory forensics is not in enforce,
+   so collect sends no heartbeat) and nothing frozen, the watchdog sleeps
+   this long; a heartbeat wakes it at once. The kernel freezes nothing
+   while the lease is stale (D168), so a sleeping watchdog misses no
+   deadline. For the first seconds after a start it looks every second
+   for the pinned maps of a previous agent (D176). */
+constexpr std::int64_t kIdleWatchMs = 10000;
+constexpr std::int64_t kStartupWatchMs = 30000;
 
 std::int64_t mono_ms() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -90,7 +98,10 @@ std::uint64_t num_of(const json& r, const char* k) {
 
 BpfHost::BpfHost(std::string state_dir, std::string log_level, bool pins)
     : state_dir_(std::move(state_dir)), log_level_(std::move(log_level)), use_pins_(pins) {
-  watchdog_ = std::thread([this] { watch(); });
+  watchdog_ = std::thread([this] {
+    log::name_thread("ecl-bpf-wd");
+    watch();
+  });
 }
 
 BpfHost::~BpfHost() {
@@ -403,21 +414,28 @@ void BpfHost::fetch_maps() {
 }
 
 void BpfHost::watch() {
+  const std::int64_t started = mono_ms();
   std::unique_lock<std::mutex> lk(cv_mu_);
   while (!wd_stop_) {
     lk.unlock();
     fetch_maps();
     const std::uint64_t now = mono_ns();
     const auto now_ms = static_cast<std::int64_t>(now / 1000000ULL);
+    bool busy = false;
     {
       std::lock_guard<std::mutex> fl(wd_mu_);
-      if (lease_fd_ >= 0 && now_ms - last_hb_ms_.load() < kHeartbeatMs) (void)memf::kernel::lease_write(lease_fd_, now);
+      if (lease_fd_ >= 0 && now_ms - last_hb_ms_.load() < kHeartbeatMs) {
+        (void)memf::kernel::lease_write(lease_fd_, now);
+        busy = true;
+      }
       const std::uint64_t limit = (static_cast<std::uint64_t>(freeze_max_ms_.load()) + 50) * 1000000ULL;
       std::vector<int> fds;
       if (frozen_fd_ >= 0) fds.push_back(frozen_fd_);
       fds.insert(fds.end(), old_frozen_.begin(), old_frozen_.end());
+      if (!old_frozen_.empty()) busy = true;
       for (int fd : fds) {
         for (const auto& f : memf::kernel::frozen_entries(fd)) {
+          busy = true;
           if (f.ts > now || now - f.ts <= limit) continue;
           const bool ok = memf::kernel::resume(f.pid, f.start_time);
           memf::kernel::frozen_delete(fd, f.pid);
@@ -435,12 +453,28 @@ void BpfHost::watch() {
         }
       }
     }
+    std::int64_t wait = kWatchMs;
+    if (!busy) wait = mono_ms() - started < kStartupWatchMs ? 1000 : kIdleWatchMs;
     lk.lock();
-    cv_.wait_for(lk, std::chrono::milliseconds(kWatchMs), [this] { return wd_stop_; });
+    if (wait == kWatchMs) {
+      cv_.wait_for(lk, std::chrono::milliseconds(wait), [this] { return wd_stop_; });
+    } else {
+      /* Idle: a heartbeat (enforce began) or a stop wakes it early. */
+      const std::int64_t hb = last_hb_ms_.load();
+      cv_.wait_for(lk, std::chrono::milliseconds(wait), [this, hb] { return wd_stop_ || last_hb_ms_.load() != hb; });
+    }
   }
 }
 
-void BpfHost::mf_heartbeat() { last_hb_ms_.store(mono_ms()); }
+void BpfHost::mf_heartbeat() {
+  const std::int64_t now = mono_ms();
+  const std::int64_t prev = last_hb_ms_.exchange(now);
+  if (now - prev >= kHeartbeatMs) {
+    /* The watchdog may be idle: the lease must be written now. */
+    std::lock_guard<std::mutex> lk(cv_mu_);
+    cv_.notify_all();
+  }
+}
 
 void BpfHost::mf_freeze_max(int ms) { freeze_max_ms_.store(ms > 0 ? ms : 250); }
 

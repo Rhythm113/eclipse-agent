@@ -68,6 +68,8 @@ void note_outbox(std::size_t depth) noexcept;
 
 /* Counters of count_shed since the last call, cleared. */
 std::map<std::string, std::uint64_t> take_shed();
+/* Whether count_shed counted anything since the last take_shed. */
+bool shed_pending();
 /* Ring drop totals by object as last noted. */
 std::map<std::string, std::uint64_t> ring_totals();
 

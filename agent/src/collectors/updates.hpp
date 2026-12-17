@@ -103,6 +103,7 @@ class UpdatesCollector : public Collector {
   UpdatesCollector(UpdatesOptions opt, StateStore* state, std::string root = "");
   const char* name() const override { return "updates"; }
   std::int64_t interval_ms() const override { return 60000; }
+  bool stretchable() const override { return true; }
   std::int64_t first_delay_ms() const override { return 5000; }
   void tick(std::int64_t wall_ms, Sink& sink) override;
 

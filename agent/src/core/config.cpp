@@ -624,6 +624,7 @@ Config parse_config(std::string_view text) {
   get_string(root, "transport", c.transport);
   get_string(root, "ws_url", c.ws_url);
   get_string(root, "ws_ca_file", c.ws_ca_file);
+  get_string(root, "profile", c.profile);
 
   if (auto it = root.find("web"); it != root.end() && !it->is_null()) {
     if (!it->is_object()) throw ConfigError("config: \"web\" must be an object");
@@ -669,6 +670,9 @@ Config parse_config(std::string_view text) {
   }
   if (c.log_level != "debug" && c.log_level != "info" && c.log_level != "warn" && c.log_level != "error") {
     throw ConfigError("config: \"log_level\" must be debug, info, warn or error");
+  }
+  if (c.profile != "auto" && c.profile != "minimal" && c.profile != "standard" && c.profile != "full") {
+    throw ConfigError("config: \"profile\" must be auto, minimal, standard or full");
   }
   if (c.mode != "none" && c.mode != "php-apache" && c.mode != "php-nginx" && c.mode != "java-tomcat") {
     throw ConfigError("config: \"mode\" must be php-apache, php-nginx, java-tomcat or none");

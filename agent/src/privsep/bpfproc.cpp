@@ -177,6 +177,7 @@ class BpfServer {
       case BpfOp::Hello:
         return {{"ok", false}, {"error", "hello was already received"}};
       case BpfOp::EdrOpen: {
+        if (r.args.contains("ring_bytes")) bpfenv::env().edr_ring_bytes = r.args.at("ring_bytes").get<std::uint32_t>();
         json out = edr_open(fds);
         give_back_heap();
         return out;
@@ -193,6 +194,7 @@ class BpfServer {
                 {"probes", states_to_json(edr_->probes())},
                 {"dns_probes", states_to_json(edr_->dns_probes())}};
       case BpfOp::MfOpen: {
+        if (r.args.contains("ring_bytes")) bpfenv::env().mf_ring_bytes = r.args.at("ring_bytes").get<std::uint32_t>();
         json out = mf_open(fds);
         give_back_heap();
         return out;
@@ -389,8 +391,15 @@ bool parse_bpf_request(std::string_view msg, BpfRequest& out, std::string& err) 
     case BpfOp::MfEgress:
       return egress_ok(a, err);
     case BpfOp::EdrOpen:
-    case BpfOp::EdrStatus:
     case BpfOp::MfOpen:
+      /* Phase 26c: the ring buffer size of the host profile, optional. */
+      if (a.contains("ring_bytes") &&
+          (!a.at("ring_bytes").is_number_unsigned() || !bpfenv::ring_bytes_ok(a.at("ring_bytes").get<std::uint64_t>()))) {
+        err = "ring_bytes must be a power of two from 64 KiB to 16 MiB";
+        return false;
+      }
+      return true;
+    case BpfOp::EdrStatus:
     case BpfOp::MfStatus:
     case BpfOp::MfCheckLinks:
     case BpfOp::MfShutdown:
@@ -554,7 +563,8 @@ int bpf_main(const std::string& dir, const std::string& caps_hex, bool pins, con
   bool done = false;
   while (!stop.load() && !done) {
     pollfd pfds[2] = {{kChildFd, POLLIN, 0}, {peer, POLLIN, 0}};
-    const int pr = ::poll(pfds, peer >= 0 ? 2 : 1, 1000);
+    /* A signal ends the wait (EINTR); nothing else is timed here. */
+    const int pr = ::poll(pfds, peer >= 0 ? 2 : 1, 10000);
     if (pr < 0 && errno != EINTR) {
       log::warn("bpf: poll: ", std::strerror(errno));
       break;

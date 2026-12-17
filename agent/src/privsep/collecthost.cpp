@@ -291,6 +291,11 @@ bool CollectHost::start_child(std::int64_t now, std::string& err) {
   spec.change_user = change_user_;
   spec.seqpacket = true;
   spec.host_view = true;
+  /* The journal files are 0640 root:systemd-journal; the group reads them
+     and nothing else (Phase 26a, D348). */
+  if (change_user_) {
+    if (auto g = find_group("systemd-journal")) spec.groups.push_back(*g);
+  }
   auto child = spawn(spec, err);
   if (!child) return false;
   /* The server thread blocks on the channel itself. */
@@ -315,7 +320,10 @@ bool CollectHost::start_child(std::int64_t now, std::string& err) {
     err = "the config could not be sent";
     return false;
   }
-  server_ = std::thread([this, fd = child->fd] { serve(fd); });
+  server_ = std::thread([this, fd = child->fd] {
+    log::name_thread("ecl-collect-srv");
+    serve(fd);
+  });
   log::info("privsep: collect started as pid ", child->pid,
             change_user_ ? " (user eclipse-collect, no capabilities)" : " (same user)");
   return true;
@@ -482,7 +490,10 @@ void CollectHost::attach_for_test(pid_t pid, int fd) {
   }
   refresh_allow(mono_ms());
   next_start_ = mono_ms() + 3600000; /* never starts a real collect */
-  server_ = std::thread([this, fd] { serve(fd); });
+  server_ = std::thread([this, fd] {
+    log::name_thread("ecl-collect-srv");
+    serve(fd);
+  });
 }
 
 /* ---- the server ---- */
@@ -505,10 +516,16 @@ void CollectHost::serve(int fd) {
   std::string msg, err;
   std::vector<int> in;
   for (;;) {
-    const int r = recv_packet(fd, msg, in, 1000, err);
-    if (r == 0) break;
+    /* stop() shuts the socket down, which ends the wait (Phase 26b: it
+       was a 1 s timeout for nothing). */
+    const int r = recv_packet(fd, msg, in, 60000, err);
+    if (r == 0) {
+      if (d_.wake) d_.wake(); /* the child is gone: the loop restarts it */
+      break;
+    }
     if (r < 0) {
       if (err == "timeout") continue;
+      if (d_.wake) d_.wake();
       break;
     }
     for (int f : in) ::close(f);
@@ -686,6 +703,7 @@ json CollectHost::handle(const CollectRequest& r, std::vector<int>& fds, bool& s
     case CollectOp::CommandResult: {
       std::lock_guard<std::mutex> lk(res_mu_);
       if (results_.size() < 256) results_.emplace_back(a.at("cid").get<std::string>(), a.at("result"));
+      if (d_.wake) d_.wake();
       return {{"ok", true}};
     }
   }

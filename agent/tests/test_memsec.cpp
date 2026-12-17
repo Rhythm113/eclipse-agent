@@ -445,7 +445,8 @@ TEST_CASE("crash: journal lines through the collector") {
     CHECK_EQ(e[2].type, std::string("crash.process.stack_smash"));
     CHECK_EQ(e[2].severity, 5);
   }
-  CHECK_EQ(st.get("crash_journal_cursor").get<std::string>(), std::string("s=abc;i=3"));
+  /* The journal Feed keeps the one cursor since Phase 26a (D348). */
+  CHECK(st.get("crash_journal_cursor").is_null());
 }
 
 TEST_CASE("crash: rate limit") {

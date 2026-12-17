@@ -9,10 +9,8 @@
 
 #include <cstddef>
 
-#include "collectors/crash.hpp"
+#include "collectors/journal.hpp"
 #include "collectors/packages.hpp"
-#include "collectors/ssh.hpp"
-#include "collectors/syslog.hpp"
 
 namespace eclipse::privsep {
 
@@ -56,23 +54,9 @@ bool journal(const Argv& a, std::string& why) {
     why = "not a journal follower of the collectors";
     return false;
   }
-  const std::string& fields = a[6];
-  if (fields == collectors::kSshJournalFields) {
-    /* ssh: cursor, then the two identifiers. */
-    if (a.size() == 10 && cursor_arg(a[7]) && a[8] == "SYSLOG_IDENTIFIER=sshd" &&
-        a[9] == "SYSLOG_IDENTIFIER=sshd-session")
-      return true;
-  } else if (fields == collectors::kCrashJournalFields) {
-    /* crash: cursor, then --grep when journalctl has PCRE2. */
-    if (a.size() == 8 && cursor_arg(a[7])) return true;
-    if (a.size() == 9 && cursor_arg(a[7]) && a[8] == std::string("--grep=") + collectors::kCrashGrep) return true;
-  } else if (fields == collectors::kSyslogJournalFields) {
-    /* syslog: --priority=0..7, then the cursor. */
-    std::string pr;
-    if (a.size() == 9 && starts(a[7], "--priority=", pr) && pr.size() == 1 && pr[0] >= '0' && pr[0] <= '7' &&
-        cursor_arg(a[8]))
-      return true;
-  }
+  /* One follower with the union of the collectors' fields, then the
+     cursor (Phase 26a, D348); the journal Feed filters itself. */
+  if (a.size() == 8 && a[6] == collectors::journal::kFields && cursor_arg(a[7])) return true;
   why = "journalctl arguments not in the table";
   return false;
 }

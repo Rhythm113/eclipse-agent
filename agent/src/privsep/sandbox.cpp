@@ -24,6 +24,8 @@
 
 #include <cerrno>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <fstream>
 #include <sstream>
 
@@ -227,7 +229,8 @@ void close_from(int first) {
     if (::prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0) != 0) child_fail(120);
   }
   if (spec.change_user) {
-    if (::syscall(SYS_setgroups, 0, nullptr) != 0) child_fail(119);
+    if (::syscall(SYS_setgroups, spec.groups.size(), spec.groups.empty() ? nullptr : spec.groups.data()) != 0)
+      child_fail(119);
     const auto g = spec.account.gid;
     const auto u = spec.account.uid;
     if (::syscall(SYS_setresgid, g, g, g) != 0) child_fail(119);
@@ -801,6 +804,26 @@ void common_calls(Filter& f, Profile p) {
        }) {
     f.allow(nr);
   }
+  /* The collect child's journal reader: sd-journal watches the journal
+     folders with inotify (Phase 26a, D348). */
+  if (collect) {
+    for (long nr : {
+#ifdef __NR_inotify_init
+             NR(inotify_init),
+#endif
+#ifdef __NR_inotify_init1
+             NR(inotify_init1),
+#endif
+#ifdef __NR_inotify_add_watch
+             NR(inotify_add_watch),
+#endif
+#ifdef __NR_inotify_rm_watch
+             NR(inotify_rm_watch),
+#endif
+         }) {
+      f.allow(nr);
+    }
+  }
   /* Sockets: local, IPv4, IPv6 and netlink (glibc's resolver) only; the
      bpf child local only. */
 #ifdef __NR_socket
@@ -901,6 +924,25 @@ std::optional<Account> find_account(const std::string& name) {
       a.uid = static_cast<uid_t>(std::stoul(f[2]));
       a.gid = static_cast<gid_t>(std::stoul(f[3]));
       return a;
+    } catch (const std::exception&) {
+      return std::nullopt;
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<gid_t> find_group(const std::string& name) {
+  auto text = fs::read_file("/etc/group", 4u << 20);
+  if (!text || name.empty()) return std::nullopt;
+  std::istringstream in(*text);
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.compare(0, name.size() + 1, name + ":") != 0) continue;
+    const auto a = line.find(':', name.size() + 1);
+    if (a == std::string::npos) return std::nullopt;
+    const auto b = line.find(':', a + 1);
+    try {
+      return static_cast<gid_t>(std::stoul(line.substr(a + 1, b == std::string::npos ? b : b - a - 1)));
     } catch (const std::exception&) {
       return std::nullopt;
     }
@@ -1180,14 +1222,31 @@ nlohmann::json process_facts(pid_t pid) {
       j["seccomp"] = value("Seccomp:") == "2" ? "filter" : value("Seccomp:");
     }
   }
+  /* A process keeps its namespaces: read once per pid (Phase 26b). */
+  static std::mutex ns_mu;
+  static std::map<pid_t, nlohmann::json> ns_seen;
+  {
+    std::lock_guard<std::mutex> lk(ns_mu);
+    if (auto it = ns_seen.find(pid); it != ns_seen.end()) {
+      j["namespaces"] = it->second;
+      return j;
+    }
+  }
   nlohmann::json ns = nlohmann::json::array();
+  bool complete = true;
   for (const char* n : {"mnt", "ipc", "uts", "pid", "net", "user"}) {
     char a[128] = {0}, b[128] = {0};
     const auto ours = ::readlink((std::string("/proc/self/ns/") + n).c_str(), a, sizeof a - 1);
     const auto theirs = ::readlink(("/proc/" + std::to_string(pid) + "/ns/" + n).c_str(), b, sizeof b - 1);
+    if (ours <= 0 || theirs <= 0) complete = false;
     if (ours > 0 && theirs > 0 && std::strcmp(a, b) != 0) ns.push_back(n);
   }
   j["namespaces"] = ns;
+  if (complete) {
+    std::lock_guard<std::mutex> lk(ns_mu);
+    if (ns_seen.size() > 64) ns_seen.clear();
+    ns_seen[pid] = ns;
+  }
   return j;
 }
 

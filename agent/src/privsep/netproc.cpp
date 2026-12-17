@@ -38,7 +38,10 @@ constexpr std::int64_t kHandshakeMs = 15000;
 constexpr std::int64_t kRefusedRetryMs = 300000;
 constexpr double kTokenRate = 20.0;
 constexpr double kTokenBurst = 40.0;
-constexpr std::int64_t kReportMs = 1000;
+/* Phase 26b: a change of phase, generation or transport is reported at
+   once; a change of the counters alone at most this often; no change,
+   never (it was every second). */
+constexpr std::int64_t kReportMs = 5000;
 
 std::int64_t mono_ms() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -126,10 +129,13 @@ void NetProcess::report_link(bool force) {
             {"spool", spool_ ? spool_->waiting() : 0},
             {"transport", enroll::transport_name(transport_)}};
   const std::string key = j.dump();
-  if (!force && key == last_report_ && now < next_report_) return;
+  const std::string state = json{{"phase", j["phase"]}, {"gen", gen_}, {"transport", j["transport"]}}.dump();
+  const bool counters = key != last_report_ || load::shed_pending();
+  if (!force && state == last_state_ && (!counters || now < next_report_)) return;
   auto shed = load::take_shed();
   if (!shed.empty()) j["shed"] = shed;
   last_report_ = key;
+  last_state_ = state;
   next_report_ = now + kReportMs;
   (void)broker_->send(Msg::Link, j.dump());
   to_collect(Msg::Link, j.dump());
@@ -362,9 +368,12 @@ void NetProcess::handle_frame(const proto::Frame& f, std::int64_t now) {
       json j = json::parse(f.payload, nullptr, false);
       if (!j.is_object()) return;
       auto hint = j.find("load");
-      if (hint != j.end() && hint->is_number_integer()) {
-        (void)broker_->send(Msg::Hint, json{{"load", hint->get<int>()}}.dump());
-        to_collect(Msg::Hint, json{{"load", hint->get<int>()}}.dump());
+      /* Phase 26b: every ack carries the hint; only a change wakes the
+         broker and collect. */
+      if (hint != j.end() && hint->is_number_integer() && hint->get<int>() != last_hint_) {
+        last_hint_ = hint->get<int>();
+        (void)broker_->send(Msg::Hint, json{{"load", last_hint_}}.dump());
+        to_collect(Msg::Hint, json{{"load", last_hint_}}.dump());
       }
       if (type == proto::Type::HeartbeatAck) return;
       auto it = j.find("seq");
@@ -437,6 +446,7 @@ void NetProcess::handle_broker(const proto::Frame& f) {
       collect_ = std::make_unique<Channel>(fd);
       log::info("net: collect connected");
       if (!last_server_.empty()) to_collect(Msg::Server, last_server_);
+      if (last_hint_ >= 0) to_collect(Msg::Hint, json{{"load", last_hint_}}.dump());
       report_link(true);
       return;
     }
@@ -586,7 +596,8 @@ int NetProcess::run(const std::atomic<bool>& stop) {
       collect_.reset();
     }
 
-    std::int64_t wait = 1000;
+    /* Phase 26b: no beat of its own below the heartbeat; frames wake it. */
+    std::int64_t wait = 5000;
     if (!conn_) wait = std::clamp<std::int64_t>(next_connect_ - now, 0, 1000);
     if (conn_ && (phase_ == Phase::Active || phase_ == Phase::Pending)) {
       wait = std::clamp<std::int64_t>(next_heartbeat_ - now, 0, wait);

@@ -263,6 +263,12 @@ Phase 23 adds the memory forensics and load states (`MEMFORENSICS.md`):
 `memforensics` is re-sent when anything but the counters changes, `load` when the level or the
 shadow state changes.
 
+Phase 26 adds the host profile:
+
+| Key              | Contents |
+|------------------|----------|
+| `profile`        | `name` (`minimal`, `standard` or `full`), `chosen` (`auto` or a name, from agent.conf or `profile.set`), `mem_total_mb`, `stretch_pct` (periodic collector intervals in percent), `sink_events`, `edr_ring_kb`, `memf_ring_kb` |
+
 PLAN 14.23 adds the privilege separation state, sent by every agent from 0.1.4 on:
 
 | Key              | Contents |
@@ -380,7 +386,8 @@ signature replaces the old one.
 The commands are `master.set`, `edr.set` (Phase 14), `dns.set` (Phase 16) and, from Phase 20,
 `cmd.set`, `syslog.set`, `db.set` and `db.discover`, described in that order below, followed by
 the Phase 21 host actions `host.list`, `ssh.kill`, `tcp.kill`, `net.block`, `net.unblock`,
-`php.kill` and `pkg.update`, and the Phase 23 commands `memf.set` and `load.set` at the end.
+`php.kill` and `pkg.update`, the Phase 23 commands `memf.set` and `load.set`, and the Phase 26
+command `profile.set` at the end.
 
 `master.set` takes `args {hash, sign_key, proof}`:
 
@@ -557,6 +564,13 @@ most 8: LINE` and `cannot store memf-control.json: ...`.
 manual level), `for` seconds (default 3600, at most 86400), `reason` at most 200 characters and
 `by` the user or `cli`. The manual level lasts until `for` runs out or `auto` is sent; each
 change is a `load.set` event and the state is the `load` section of the inventory.
+
+`profile.set` (Phase 26) takes `args {profile}`: `auto`, `minimal`, `standard` or `full`. It is
+kept in the collect process's `profile.json` (mode 0600) and wins over agent.conf until `auto` is
+sent. The collector intervals, the Sink limits and heap trimming change at once; the eBPF ring
+buffers and the EDR cache sizes when the agent starts again. The answer is `{profile, effective,
+restart_for}`; an unknown name fails with `profile must be auto, minimal, standard or full`. The
+state is the `profile` section of the inventory.
 
 ## 5. Limits
 

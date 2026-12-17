@@ -9,6 +9,7 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -29,7 +30,20 @@ namespace eclipse::collectors {
 namespace {
 constexpr std::size_t kMaxFieldsBytes = 16384;
 constexpr std::size_t kMaxRawBytes = 8192;
-constexpr std::int64_t kPollCapMs = 500;
+/* Phase 26b: a lane sleeps until its next tick, at most this long; stop()
+   wakes it through stop_fd_. It was 500 ms. */
+constexpr std::int64_t kPollCapMs = 30000;
+}
+
+void Sink::set_limits(std::size_t max_events, std::size_t max_samples) {
+  std::lock_guard<std::mutex> lock(mu_);
+  max_events_ = std::clamp<std::size_t>(max_events, 100, kMaxEvents);
+  max_samples_ = std::clamp<std::size_t>(max_samples, 1000, kMaxSamples);
+}
+
+std::size_t Sink::max_events() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return max_events_;
 }
 
 void Sink::sample(std::int64_t ts, std::string name, double value) {
@@ -52,7 +66,7 @@ void Sink::sample(std::int64_t ts, std::string name, double value) {
     }
     g.last = ts;
   }
-  if (samples_.size() >= kMaxSamples) {
+  if (samples_.size() >= max_samples_) {
     ++dropped_;
     return;
   }
@@ -158,7 +172,7 @@ void Sink::summarise_locked(const Event& e) {
 
 void Sink::push_locked(Event e, bool keep) {
   /* The last kReserve places are for warnings (D159). */
-  const std::size_t room = keep || e.severity >= 6 ? kMaxEvents : kMaxEvents - kReserve;
+  const std::size_t room = keep || e.severity >= 6 ? max_events_ : max_events_ - max_events_ / 5;
   if (events_.size() >= room) {
     ++dropped_;
     ++st_.full;
@@ -268,7 +282,18 @@ std::size_t Sink::dropped() const {
   return dropped_;
 }
 
-Hub::~Hub() { stop(); }
+Hub::~Hub() {
+  stop();
+  if (stop_fd_ >= 0) ::close(stop_fd_);
+}
+
+void Hub::set_stretch(int percent) { stretch_.store(std::clamp(percent, 100, 1000)); }
+
+std::int64_t Hub::interval_of(const Entry& e) const {
+  const std::int64_t iv = e.c->interval_ms();
+  if (!e.c->stretchable()) return iv;
+  return iv * stretch_.load() / 100;
+}
 
 void Hub::add(std::unique_ptr<Collector> c, Lane lane) {
   Entry e;
@@ -278,17 +303,28 @@ void Hub::add(std::unique_ptr<Collector> c, Lane lane) {
 
 void Hub::start() {
   stop_ = false;
-  if (!fast_.empty()) fast_thread_ = std::thread([this] { loop(fast_); });
-  if (!slow_.empty()) slow_thread_ = std::thread([this] { loop(slow_); });
-  if (!web_.empty()) web_thread_ = std::thread([this] { loop(web_); });
-  if (!db_.empty()) db_thread_ = std::thread([this] { loop(db_); });
-  if (!scripts_.empty()) scripts_thread_ = std::thread([this] { loop(scripts_); });
-  if (!edr_.empty()) edr_thread_ = std::thread([this] { loop(edr_); });
-  if (!memf_.empty()) memf_thread_ = std::thread([this] { loop(memf_); });
+  if (stop_fd_ < 0) stop_fd_ = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  auto lane = [this](std::vector<Entry>& entries, const char* name) {
+    return std::thread([this, &entries, name] {
+      log::name_thread(name);
+      loop(entries);
+    });
+  };
+  if (!fast_.empty()) fast_thread_ = lane(fast_, "ecl-fast");
+  if (!slow_.empty()) slow_thread_ = lane(slow_, "ecl-slow");
+  if (!web_.empty()) web_thread_ = lane(web_, "ecl-web");
+  if (!db_.empty()) db_thread_ = lane(db_, "ecl-db");
+  if (!scripts_.empty()) scripts_thread_ = lane(scripts_, "ecl-scripts");
+  if (!edr_.empty()) edr_thread_ = lane(edr_, "ecl-edr");
+  if (!memf_.empty()) memf_thread_ = lane(memf_, "ecl-memf");
 }
 
 void Hub::stop() {
   stop_ = true;
+  if (stop_fd_ >= 0) {
+    const std::uint64_t one = 1;
+    (void)!::write(stop_fd_, &one, sizeof one);
+  }
   proc::cancel_all();
   if (fast_thread_.joinable()) fast_thread_.join();
   if (slow_thread_.joinable()) slow_thread_.join();
@@ -314,16 +350,20 @@ void Hub::loop(std::vector<Entry>& entries) {
         e.c->tick(wall_now_ms(), sink_);
         if (e.failures > 0) log::info("collector ", e.c->name(), " recovered");
         e.failures = 0;
-        e.next = mono_now_ms() + e.c->interval_ms();
+        e.next = mono_now_ms() + interval_of(e);
       } catch (const std::exception& ex) {
         if (e.failures++ % 20 == 0) log::warn("collector ", e.c->name(), " failed: ", ex.what());
-        e.next = mono_now_ms() + std::max<std::int64_t>(e.c->interval_ms(), 30000);
+        e.next = mono_now_ms() + std::max<std::int64_t>(interval_of(e), 30000);
       }
       now = mono_now_ms();
     }
 
     pfds.clear();
     owners.clear();
+    if (stop_fd_ >= 0) {
+      pfds.push_back({stop_fd_, POLLIN, 0});
+      owners.push_back(nullptr);
+    }
     std::int64_t wait = kPollCapMs;
     for (auto& e : entries) {
       wait = std::min(wait, e.next - now);
@@ -339,6 +379,7 @@ void Hub::loop(std::vector<Entry>& entries) {
     for (std::size_t i = 0; i < pfds.size(); ++i) {
       if (pfds[i].revents == 0) continue;
       auto* e = owners[i];
+      if (!e) continue; /* the stop eventfd */
       try {
         e->c->on_readable(wall_now_ms(), sink_);
       } catch (const std::exception& ex) {

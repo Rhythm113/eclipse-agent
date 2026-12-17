@@ -521,14 +521,26 @@ void MemfCollector::refresh_protected(std::int64_t wall_ms) {
   {
     /* D228 / PLAN 14.19 stage 2: the auth-chain programs are protected by
        name, always, on top of the configured list. */
+    std::map<std::uint32_t, ProtectSeen> seen;
     if (DIR* d = ::opendir(proc_root_.c_str())) {
       while (auto* ent = ::readdir(d)) {
         std::uint64_t n = 0;
         if (!parse_u64(ent->d_name, n) || n == 0 || n >= (1u << 30)) continue;
         const auto pid = static_cast<std::uint32_t>(n);
-        std::string comm;
-        if (auto t = fs::read_file(proc_file(proc_root_, pid, "comm"), 256)) comm = fs::trim(*t);
-        const std::string exe = base_of(strip_deleted(read_link(proc_file(proc_root_, pid, "exe"))));
+        memf::Stat ps;
+        auto st_text = fs::read_file(proc_file(proc_root_, pid, "stat"), 4096);
+        if (!st_text || !memf::parse_stat(*st_text, ps)) continue;
+        ProtectSeen cur;
+        cur.start = ps.start_time;
+        cur.comm = ps.comm;
+        auto old = protect_seen_.find(pid);
+        if (old != protect_seen_.end() && old->second.start == cur.start && old->second.comm == cur.comm) {
+          cur = old->second;
+        } else {
+          cur.exe = base_of(strip_deleted(read_link(proc_file(proc_root_, pid, "exe"))));
+        }
+        const std::string& comm = cur.comm;
+        const std::string exe = cur.exe;
         if (want.size() < L::kMaxProtected) {
           if (memf::auth_chain_name(comm)) want.insert(pid);
           for (const auto& name : opt_.protected_names) {
@@ -541,16 +553,25 @@ void MemfCollector::refresh_protected(std::int64_t wall_ms) {
         /* D169: the programs whose threaded processes may be killed. */
         if (kt.size() < L::kMaxProtected &&
             (kill_threaded_names_.count(comm) || (!exe.empty() && kill_threaded_names_.count(exe)))) {
-          struct stat st {};
-          const int efd = privops::proc_open(proc_root_, pid, "exe");
-          if (efd >= 0) {
-            if (::fstat(efd, &st) == 0) kt.emplace_back(st.st_ino, kdev(st.st_dev));
-            ::close(efd);
+          if (!cur.kt_done) {
+            struct stat st {};
+            const int efd = privops::proc_open(proc_root_, pid, "exe");
+            if (efd >= 0) {
+              if (::fstat(efd, &st) == 0) {
+                cur.kt_ino = st.st_ino;
+                cur.kt_dev = kdev(st.st_dev);
+                cur.kt_done = true;
+              }
+              ::close(efd);
+            }
           }
+          if (cur.kt_done) kt.emplace_back(cur.kt_ino, cur.kt_dev);
         }
+        if (seen.size() < 65536) seen.emplace(pid, std::move(cur));
       }
       ::closedir(d);
     }
+    protect_seen_ = std::move(seen); /* processes that went are dropped */
   }
   std::sort(kt.begin(), kt.end());
   kt.erase(std::unique(kt.begin(), kt.end()), kt.end());

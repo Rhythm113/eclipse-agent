@@ -11,6 +11,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/eventfd.h>
 #include <pwd.h>
 #include <signal.h>
 #include <sodium.h>
@@ -58,7 +59,12 @@ namespace {
 
 using nlohmann::json;
 
-constexpr std::int64_t kDrainMs = 1000;
+/* The broker's own events, action results, the master file; 2 s since
+   Phase 26b. */
+constexpr std::int64_t kDrainMs = 2000;
+/* The status file, the agent pids and the broker's inventory keys (written
+   only when they changed); 15 s since Phase 26b, 5 s before. */
+constexpr std::int64_t kStatusMs = 15000;
 constexpr std::size_t kChanReadChunk = std::size_t{32} * 1024;
 constexpr std::size_t kChanMaxBacklog = 4u << 20;
 constexpr std::size_t kConnHighWater = 1u << 20;
@@ -164,6 +170,7 @@ Session::~Session() {
   dying_.clear();
   std::lock_guard<std::mutex> lk(peer_mu_);
   for (int f : peer_q_) ::close(f);
+  if (wake_fd_ >= 0) ::close(wake_fd_);
   peer_q_.clear();
 }
 
@@ -239,10 +246,14 @@ void Session::start_children() {
       err = std::string("socketpair: ") + std::strerror(errno);
       return -1;
     }
-    std::lock_guard<std::mutex> lk(peer_mu_);
-    peer_q_.push_back(sv[1]);
+    {
+      std::lock_guard<std::mutex> lk(peer_mu_);
+      peer_q_.push_back(sv[1]);
+    }
+    wake();
     return sv[0];
   };
+  d.wake = [this] { wake(); };
   collect_ = std::make_unique<privsep::CollectHost>(std::move(d));
   /* The enforcer's nft table goes once at start; collect runs no program
      (D315). */
@@ -259,6 +270,12 @@ void Session::start_children() {
   ao.web = cfg_.web;
   actions_ = std::make_unique<actions::Runner>(std::move(ao), sink_);
   actions_->start();
+}
+
+void Session::wake() {
+  if (wake_fd_ < 0) return;
+  const std::uint64_t one = 1;
+  (void)!::write(wake_fd_, &one, sizeof one);
 }
 
 void Session::drain_broker(std::int64_t now) {
@@ -303,10 +320,18 @@ void Session::service_collect(std::int64_t now) {
   if (bpf_) bpf_->poll();
   if (!collect_) return;
   collect_->poll(now);
+  /* A child that came or went shows in the status file and the pids at
+     once, not at the next beat (Phase 26b). */
+  const std::pair<pid_t, pid_t> pids{collect_->pid(), bpf_ ? bpf_->pid() : -1};
+  if (pids != child_pids_) {
+    child_pids_ = pids;
+    next_status_ = 0;
+  }
   for (const auto& why : collect_->take_restarts()) {
     sink_.event(agent_event("agent.privsep.restart", 6, {{"process", "collect"}, {"reason", why}},
                             "privilege separation: the collect process " + why + "; it is started again"));
     pids_sent_.clear();
+    next_status_ = 0; /* new pids and status at once, not at the next beat */
   }
   for (auto& [cid, result] : collect_->take_results()) finish_command(cid, result);
   /* A setter collect never answered (it died meanwhile). */
@@ -605,7 +630,13 @@ void Session::on_link(const json& j) {
     }
   }
   if (net_phase_ != "starting") net_error_.clear();
-  write_status();
+  /* Phase 26b: the file follows a change of the link at once; the
+     counters wait for the status beat. */
+  const std::string link_key = net_phase_ + ";" + std::to_string(net_gen_) + ";" + net_transport_ + ";" + net_error_;
+  if (link_key != link_written_) {
+    link_written_ = link_key;
+    write_status();
+  }
 }
 
 void Session::on_server(const json& j, std::int64_t now) {
@@ -680,6 +711,16 @@ void Session::handle_net_frame(const proto::Frame& f, std::int64_t now) {
 }
 
 json Session::privsep_info() const {
+  /* Phase 26b: the status file, the broker's inventory keys and link
+     changes all ask; the facts are read at most once a second. */
+  const auto now = mono_ms();
+  if (!info_cache_.is_null() && now - info_at_ < 1000) return info_cache_;
+  info_cache_ = privsep_info_now();
+  info_at_ = now;
+  return info_cache_;
+}
+
+json Session::privsep_info_now() const {
   json j = {{"net_running", net_pid_ > 0},
             {"net_restarts", net_restarts_},
             {"command_key", !keys_.key().empty()},
@@ -707,9 +748,20 @@ void Session::write_status() {
   if (!keys_.key().empty()) j["command_key_text"] = esc::format_key(keys_.key());
   const std::string text = j.dump(2) + "\n";
   if (text == status_written_) return;
+  /* Phase 26b: the request counters move all the time; alone they are
+     written once a minute, anything else at once. */
+  json core = j;
+  if (core.contains("collect") && core["collect"].is_object()) {
+    for (const char* k : {"requests", "refused", "limited"}) core["collect"].erase(k);
+  }
+  const std::string core_text = core.dump();
+  const auto now = mono_ms();
+  if (core_text == status_core_ && status_at_ != 0 && now - status_at_ < 60000) return;
   try {
     fs::write_file_atomic(cfg_.state_dir + "/broker/status.json", text, 0600);
     status_written_ = text;
+    status_core_ = core_text;
+    status_at_ = now;
   } catch (const std::exception& e) {
     log::debug("privsep: status file: ", e.what());
   }
@@ -747,6 +799,7 @@ int Session::run(const std::atomic<bool>& stop) {
   if (keys_.key().empty()) {
     log::info("privsep: no server command key yet; host actions and setters wait for a server that signs them");
   }
+  if (wake_fd_ < 0) wake_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
   start_children();
   start_emergency_ssh();
   start_net(mono_ms());
@@ -765,7 +818,7 @@ int Session::run(const std::atomic<bool>& stop) {
        only when something in it changed. The broker's inventory keys and
        the agent's pids follow on the same beat. */
     if (now >= next_status_) {
-      next_status_ = now + 5000;
+      next_status_ = now + kStatusMs;
       write_status();
       update_pids();
       send_broker_inv();
@@ -774,7 +827,10 @@ int Session::run(const std::atomic<bool>& stop) {
       ::kill(net_pid_, SIGKILL);
     }
 
-    std::int64_t wait = std::clamp<std::int64_t>(next_drain_ - now, 0, 250);
+    /* Phase 26b: the loop sleeps until its next beat (at most a second);
+       net, the SSH channels and collect's thread wake it when they have
+       something. It used to wake every 250 ms. */
+    std::int64_t wait = std::clamp<std::int64_t>(std::min(next_drain_, next_status_) - now, 0, 1000);
     if (!net_) wait = std::min<std::int64_t>(wait, std::max<std::int64_t>(0, net_next_start_ - now));
 
     std::vector<pollfd> pfds;
@@ -793,7 +849,12 @@ int Session::run(const std::atomic<bool>& stop) {
       pfds.push_back({ch.fd, ev, 0});
       ids.push_back(cid);
     }
+    if (wake_fd_ >= 0) pfds.push_back({wake_fd_, POLLIN, 0});
     const int r = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), static_cast<int>(std::min<std::int64_t>(wait, 1000)));
+    if (wake_fd_ >= 0 && r > 0 && (pfds.back().revents & POLLIN)) {
+      std::uint64_t n = 0;
+      (void)!::read(wake_fd_, &n, sizeof n);
+    }
     if (r < 0) {
       if (errno == EINTR) continue;
       log::warn("poll failed: ", std::strerror(errno));
@@ -1062,7 +1123,8 @@ void Session::handle_command(const json& cmd) {
   } else if (name == "master.set") {
     data = master_set(args, error);
   } else if (name == "edr.set" || name == "dns.set" || name == "cmd.set" || name == "syslog.set" ||
-             name == "memf.set" || name == "load.set" || name == "db.set" || name == "db.discover") {
+             name == "memf.set" || name == "load.set" || name == "db.set" || name == "db.discover" ||
+             name == "profile.set") {
     /* PLAN 14.23.3 (D318): the collectors' settings live in collect. The
        signature is checked above; collect applies them and answers. */
     if (collect_ && collect_->send_command(id, name, args)) {

@@ -36,7 +36,15 @@ struct Env {
   std::string scratch_dir = "/tmp";
   std::map<std::string, int> tracepoint_ids;
   int pin_dir_fd = -1;
+  /* Ring buffer sizes from the host profile (Phase 26c); 0 keeps the
+     object's own (EDR 4 MiB, memory forensics 1 MiB). */
+  std::uint32_t edr_ring_bytes = 0;
+  std::uint32_t mf_ring_bytes = 0;
 };
+
+/* A ring buffer size the kernel takes: a power of two from 64 KiB to
+   16 MiB. */
+inline bool ring_bytes_ok(std::uint64_t n) { return n >= (64u << 10) && n <= (16u << 20) && (n & (n - 1)) == 0; }
 
 Env& env();
 

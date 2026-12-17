@@ -14,8 +14,11 @@
 #include <memory>
 
 #include "core/log.hpp"
+#include "core/profile.hpp"
+#include "edr/bpf_env.hpp"
 #include "edr/probe.hpp"
 #include "memf/probe.hpp"
+#include "memf_events.h"
 #include "privsep/bpfproc.hpp"
 #include "privsep/bpfwire.hpp"
 #include "privsep/ringbuf.hpp"
@@ -28,9 +31,20 @@ namespace {
 
 /* Loading tries several plans of programs; it can take a while. */
 constexpr int kOpenTimeoutMs = 60000;
+/* The open request's arguments: the profile's ring size (Phase 26c). */
+json ring_args(std::uint32_t bytes) {
+  json a = json::object();
+  if (bpfenv::ring_bytes_ok(bytes)) a["ring_bytes"] = bytes;
+  return a;
+}
+
 /* The broker renews the lease while heartbeats come at least every 3 s
-   (D168); collect sends one at most every 500 ms. */
+   (D168); collect sends one at most every 500 ms, in enforce only. Off
+   enforce it asks for what the watchdog resumed once a minute. */
 constexpr std::int64_t kHeartbeatEveryMs = 500;
+constexpr std::int64_t kResumedIdleMs = 60000;
+/* Drop counters and probe states are fetched at most this often. */
+constexpr std::int64_t kStatusEveryMs = 10000;
 
 std::int64_t mono_ms() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -90,6 +104,10 @@ class RemoteEdrProbe final : public edr::Probe {
   std::uint64_t drops() const override {
     std::lock_guard<std::recursive_mutex> lk(mu_);
     refresh_locked();
+    /* Phase 26b: the counters at most every kStatusEveryMs. */
+    const auto now = mono_ms();
+    if (status_at_ != 0 && now - status_at_ < kStatusEveryMs) return drops_;
+    status_at_ = now;
     json r;
     std::string err;
     if (client_->call("edr_status", json::object(), r, nullptr, err) && ok_of(r)) {
@@ -115,7 +133,7 @@ class RemoteEdrProbe final : public edr::Probe {
     json r;
     std::vector<int> fds;
     std::string err;
-    const bool sent = client_->call("edr_open", json::object(), r, &fds, err, kOpenTimeoutMs);
+    const bool sent = client_->call("edr_open", ring_args(profile::current().edr_ring_bytes), r, &fds, err, kOpenTimeoutMs);
     gen_ = client_->generation();
     if (!sent) {
       reason = "the bpf process: " + err;
@@ -166,6 +184,7 @@ class RemoteEdrProbe final : public edr::Probe {
   }
 
   BpfClient* client_;
+  mutable std::int64_t status_at_ = 0;
   mutable std::recursive_mutex mu_;
   mutable RingReader ring_;
   mutable std::uint64_t gen_ = 0;
@@ -249,7 +268,13 @@ class RemoteMemfProbe final : public memf::Probe {
 
   std::uint64_t drops() const override {
     std::lock_guard<std::recursive_mutex> lk(mu_);
-    status_locked();
+    /* Phase 26b: memforensics asks every second; the bpf process is
+       asked at most every kStatusEveryMs. */
+    const auto now = mono_ms();
+    if (status_at_ == 0 || now - status_at_ >= kStatusEveryMs) {
+      status_at_ = now;
+      status_locked();
+    }
     return drops_;
   }
 
@@ -262,7 +287,10 @@ class RemoteMemfProbe final : public memf::Probe {
 
   void heartbeat() override {
     const auto now = mono_ms();
-    if (now - last_hb_ms_ >= kHeartbeatEveryMs) {
+    /* Phase 26b: the lease only matters in enforce, where the kernel
+       freezes and refuses while it is fresh (D168); in shadow and off the
+       broker is not asked twice a second for nothing. */
+    if (enforce() && now - last_hb_ms_ >= kHeartbeatEveryMs) {
       last_hb_ms_ = now;
       (void)broker("mf_heartbeat", json::object());
     }
@@ -289,6 +317,12 @@ class RemoteMemfProbe final : public memf::Probe {
 
   std::vector<memf::ResumedEntry> take_resumed() override {
     std::vector<memf::ResumedEntry> out;
+    /* Only the watchdog resumes processes: at a start (what a previous
+       agent left frozen) and in enforce. Elsewhere once a minute is
+       enough (Phase 26b). */
+    const auto now = mono_ms();
+    if (!enforce() && last_resumed_ms_ != 0 && now - last_resumed_ms_ < kResumedIdleMs) return out;
+    last_resumed_ms_ = now;
     const json r = broker("mf_resumed", json::object());
     if (!ok_of(r) || !r.contains("entries") || !r.at("entries").is_array()) return out;
     for (const auto& e : r.at("entries")) {
@@ -344,7 +378,7 @@ class RemoteMemfProbe final : public memf::Probe {
     json r;
     std::vector<int> fds;
     std::string err;
-    const bool sent = client_->call("mf_open", json::object(), r, &fds, err, kOpenTimeoutMs);
+    const bool sent = client_->call("mf_open", ring_args(profile::current().mf_ring_bytes), r, &fds, err, kOpenTimeoutMs);
     gen_ = client_->generation();
     if (!sent) {
       reason = "the bpf process: " + err;
@@ -423,6 +457,7 @@ class RemoteMemfProbe final : public memf::Probe {
   }
 
   BpfClient* client_;
+  mutable std::int64_t status_at_ = 0;
   mutable std::recursive_mutex mu_;
   RingReader ring_;
   std::uint64_t gen_ = 0;
@@ -435,6 +470,11 @@ class RemoteMemfProbe final : public memf::Probe {
   /* The last settings, sent again after a new peer. */
   bool have_cfg_ = false;
   std::uint32_t mode_ = 0;
+  bool enforce() const {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    return mode_ == MF_MODE_ENFORCE;
+  }
+  std::int64_t last_resumed_ms_ = 0;
   std::uint32_t combo_ = 0;
   std::vector<std::uint32_t> uids_;
   bool have_protected_ = false;

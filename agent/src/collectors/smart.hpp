@@ -64,6 +64,7 @@ class SmartCollector : public Collector {
   SmartCollector(SmartOptions opt, StateStore* state, std::string smartctl = "/usr/sbin/smartctl");
   const char* name() const override { return "smart"; }
   std::int64_t interval_ms() const override { return opt_.interval_sec * 1000LL; }
+  bool stretchable() const override { return true; }
   std::int64_t first_delay_ms() const override { return 15000; }
   void tick(std::int64_t wall_ms, Sink& sink) override;
 

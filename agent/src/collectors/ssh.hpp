@@ -3,10 +3,11 @@
  * Author: Rhythm113
  *
  * SSH collector: follows sshd messages in real time, from the systemd
- * journal (a "journalctl -f -o json" child) or by tailing auth.log, and
+ * journal (through the shared journal Feed, Phase 26a) or by tailing
+ * auth.log, and
  * turns them into login, failure, scan and daemon events. utmp gives the
- * open sessions and wtmp the recent logins. Cursors are persisted, so a
- * restart neither loses nor repeats lines.
+ * open sessions and wtmp the recent logins. Cursors are persisted (the
+ * journal's by the Feed), so a restart neither loses nor repeats lines.
  */
 
 #pragma once
@@ -21,14 +22,11 @@
 #include <nlohmann/json.hpp>
 
 #include "collectors/collector.hpp"
+#include "collectors/journal.hpp"
 #include "core/config.hpp"
-#include "core/process.hpp"
 #include "core/state.hpp"
 
 namespace eclipse::collectors {
-
-/* journalctl's field list; the broker's run table matches it (D314). */
-inline constexpr const char* kSshJournalFields = "--output-fields=MESSAGE,SYSLOG_IDENTIFIER,_PID";
 
 /* Turns one sshd message into an event. ts is the time of the line. */
 std::optional<Event> parse_sshd_message(std::string_view msg, std::int64_t ts);
@@ -64,35 +62,38 @@ std::vector<UtmpEntry> parse_utmp(std::string_view bytes);
 
 class SshCollector : public Collector {
  public:
-  SshCollector(SshOptions opt, StateStore* state, std::string utmp = "/var/run/utmp",
+  /* feed: the shared journal reader; without one the journal is not a
+     source (tests). */
+  SshCollector(SshOptions opt, StateStore* state, journal::Feed* feed = nullptr, std::string utmp = "/var/run/utmp",
                std::string wtmp = "/var/log/wtmp");
   const char* name() const override { return "ssh"; }
-  std::int64_t interval_ms() const override { return 1000; }
+  /* Following the journal is the Feed's work; only the auth.log tail
+     needs a tick every second (Phase 26b). */
+  std::int64_t interval_ms() const override { return source_ == "auth.log" ? 1000 : 5000; }
   void tick(std::int64_t wall_ms, Sink& sink) override;
-  int fd() const override { return child_ ? child_->fd() : -1; }
-  void on_readable(std::int64_t wall_ms, Sink& sink) override;
 
   /* Handles one sshd message (both sources end here). Public for tests. */
   void handle_message(std::string_view msg, std::int64_t ts, std::string_view raw, Sink& sink);
+  /* One journal entry, as the Feed hands it over; the line form parses a
+     "journalctl -o json" line first. Public for tests. */
+  void handle_journal_entry(const nlohmann::json& j, Sink& sink);
+  void handle_journal_line(std::string_view line, Sink& sink);
+  /* The Feed's pre-filter: sshd's two identifiers. */
+  static bool journal_wants(const nlohmann::json& entry);
 
  private:
   void choose_source();
-  void start_journal();
   void tail_auth_log(Sink& sink);
-  void handle_journal_line(std::string_view line, Sink& sink);
   void report_minute(std::int64_t wall_ms, Sink& sink);
 
   SshOptions opt_;
   StateStore* state_;
+  journal::Feed* feed_;
   std::string utmp_;
   std::string wtmp_;
   std::string source_ = "none";
   std::string auth_path_; /* the file tail_auth_log reads, from pick_auth_log */
 
-  std::unique_ptr<proc::Child> child_;
-  std::string buf_;
-  std::int64_t restart_at_ = 0;
-  std::int64_t backoff_ms_ = 5000;
   std::int64_t last_choose_ = 0;
   std::int64_t last_daemon_start_ = 0;
 

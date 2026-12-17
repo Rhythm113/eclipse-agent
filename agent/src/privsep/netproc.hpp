@@ -95,6 +95,7 @@ class NetProcess {
   std::unique_ptr<Channel> collect_; /* D313: from the broker's PEER */
   nlohmann::json broker_inv_ = nlohmann::json::object();
   std::string last_server_; /* the last Server facts, for a new collect */
+  int last_hint_ = -1;      /* the last load hint passed on (Phase 26b) */
   std::unique_ptr<Link> conn_;
   proto::FrameReader reader_;
   Phase phase_ = Phase::Disconnected;
@@ -115,6 +116,7 @@ class NetProcess {
   std::uint64_t gen_ = 0; /* connections that reached HelloAck */
   std::int64_t next_report_ = 0;
   std::string last_report_;
+  std::string last_state_; /* phase, generation and transport last reported */
   bool stopping_ = false;
 };
 

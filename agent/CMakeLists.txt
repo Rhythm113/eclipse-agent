@@ -118,6 +118,7 @@ add_library(eclipse_agent_core STATIC
   src/core/privops.cpp
   src/core/config.cpp
   src/core/load.cpp
+  src/core/profile.cpp
   src/transport/frame.cpp
   src/transport/endpoint.cpp
   src/transport/pki.cpp
@@ -158,6 +159,7 @@ add_library(eclipse_agent_core STATIC
   src/collectors/audit.cpp
   src/collectors/cmdmon.cpp
   src/collectors/modules.cpp
+  src/collectors/journal.cpp
   src/collectors/ssh.cpp
   src/collectors/syslog.cpp
   src/collectors/net.cpp
@@ -202,7 +204,7 @@ if(ECLIPSE_STATIC_DEPS)
   target_link_libraries(eclipse_agent_core PUBLIC nlohmann_json::nlohmann_json ${ECLIPSE_DEP_LIBS} Threads::Threads util)
 else()
   target_link_libraries(eclipse_agent_core PUBLIC OpenSSL::SSL OpenSSL::Crypto nlohmann_json::nlohmann_json Threads::Threads
-                        ${ECLIPSE_DEP_LIBS} util)
+                        ${ECLIPSE_DEP_LIBS} util ${CMAKE_DL_LIBS})
 endif()
 
 #[[
@@ -340,6 +342,8 @@ if(ECLIPSE_BUILD_TESTS)
     tests/test_scripts.cpp
     tests/test_cmdmon.cpp
     tests/test_syslog.cpp
+    tests/test_journal.cpp
+    tests/test_profile.cpp
     tests/test_edr.cpp
     tests/test_memf.cpp
     tests/test_dns.cpp

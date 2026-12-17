@@ -18,6 +18,9 @@ namespace eclipse::log {
 enum class Level { Debug = 0, Info = 1, Warn = 2, Error = 3 };
 
 void set_level(Level level);
+/* Names the calling thread (at most 15 bytes are kept), so per-thread
+   CPU and wakeups can be told apart (Phase 26e). */
+void name_thread(const char* name);
 bool set_level(std::string_view name);
 bool enabled(Level level);
 void write(Level level, std::string_view message);

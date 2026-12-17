@@ -68,6 +68,7 @@ class PackagesCollector : public Collector {
   PackagesCollector(PackagesOptions opt, std::string root = "");
   const char* name() const override { return "packages"; }
   std::int64_t interval_ms() const override { return static_cast<std::int64_t>(opt_.interval_sec) * 1000; }
+  bool stretchable() const override { return true; }
   std::int64_t first_delay_ms() const override { return 3000; }
   void tick(std::int64_t wall_ms, Sink& sink) override;
 

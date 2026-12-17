@@ -216,6 +216,19 @@ class MemfCollector : public Collector {
   std::vector<std::string> web_users_found_;
   std::set<std::uint32_t> protected_;
   std::int64_t protect_at_ = 0;
+  /* What the protected-list walk learned of each process, kept while its
+     start time and name stay the same (Phase 26b): the walk then reads
+     only /proc/PID/stat, and the broker is asked for the exe link and
+     the exe file of new processes only. */
+  struct ProtectSeen {
+    std::uint64_t start = 0;
+    std::string comm;
+    std::string exe; /* base name */
+    bool kt_done = false;
+    std::uint64_t kt_ino = 0;
+    std::uint32_t kt_dev = 0;
+  };
+  std::map<std::uint32_t, ProtectSeen> protect_seen_;
   std::set<std::string> kill_threaded_names_;
   std::vector<std::pair<std::uint64_t, std::uint32_t>> kill_threaded_ino_;
   std::vector<std::pair<std::uint64_t, std::uint32_t>> jit_ino_;

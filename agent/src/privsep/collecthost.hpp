@@ -87,6 +87,9 @@ class CollectHost {
     collectors::Sink* sink = nullptr; /* the broker's own events (scripts) */
     /* A new channel to net: collect's end, or -1 with err. */
     std::function<int(std::string& err)> net_peer;
+    /* Wakes the broker's loop: a command result is waiting, or the child's
+       channel closed (Phase 26b: the loop no longer wakes every 250 ms). */
+    std::function<void()> wake;
   };
 
   explicit CollectHost(Deps d);

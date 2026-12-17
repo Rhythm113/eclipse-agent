@@ -391,6 +391,9 @@ class BpfProbe final : public Probe {
       if (auto* p = bpf_object__find_program_by_name(obj_, name.c_str())) bpf_program__set_autoload(p, false);
     }
     take_warning();
+    if (const auto rb = bpfenv::env().edr_ring_bytes; rb != 0) {
+      if (auto* m = bpf_object__find_map_by_name(obj_, "edr_events")) (void)bpf_map__set_max_entries(m, rb);
+    }
     const int err = bpfc::load(obj_, btf_path_);
     if (err != 0) {
       const auto w = take_warning();

@@ -59,6 +59,7 @@
 #include "core/fsutil.hpp"
 #include "core/log.hpp"
 #include "core/process.hpp"
+#include "core/profile.hpp"
 #include "core/state.hpp"
 #include "embedded.hpp"
 #include "enroll/enroll.hpp"
@@ -632,6 +633,9 @@ int cmd_setup(const std::vector<std::string>& args) {
 }
 
 int main(int argc, char** argv) {
+  /* Phase 26c: two malloc arenas for every agent process, so freed
+     memory of many threads does not stay in arenas of their own. */
+  eclipse::profile::limit_arenas();
   if (argc < 2) {
     usage(stderr);
     return 2;
