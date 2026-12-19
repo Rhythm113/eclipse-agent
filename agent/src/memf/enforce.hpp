@@ -38,6 +38,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -108,6 +109,46 @@ Redaction redact_stack(std::string& bytes, const std::vector<std::string>& names
 /* The remote addresses of the agent's own TCP connections (its server),
    which are never blocked and always pass the egress checks. */
 std::vector<std::string> agent_peers(const std::string& proc_root);
+
+/* When agent_peers may reuse its last walk of the agent's fds (Phase 26,
+   criterion 3): the same proc root and agent pids, no candidate socket
+   (a TCP socket owned by an agent process's uid) the walk did not see, and
+   younger than kMaxAgeMs. */
+class PeerCache {
+ public:
+  bool fresh(const std::string& root, const std::vector<int>& pids, const std::set<std::uint64_t>& cand,
+             std::int64_t now_ms) const;
+  void store(std::string root, std::vector<int> pids, std::set<std::uint64_t> cand, std::set<std::uint64_t> own,
+             std::int64_t now_ms);
+  const std::set<std::uint64_t>& own() const { return own_; }
+
+  /* The remote addresses of the agent's own connections (agent_peers).
+     uids are those of the agent processes; walk returns the socket inodes
+     the agent processes hold. A connection passes only when its inode was
+     held at the last walk and its uid is an agent uid: socket inodes come
+     from a 32-bit counter that wraps and is not checked for reuse, so an
+     inode alone does not name a socket (docs/research/phase26-proofs.md,
+     P1). Inode 0 (no file: an orphan) is never a candidate. With no uid at
+     all (no status readable) it walks every time and checks the inode
+     only, as before Phase 26. */
+  std::vector<std::string> peers(const std::string& root, const std::vector<int>& pids,
+                                 const std::vector<actions::TcpConn>& conns, const std::set<std::uint32_t>& uids,
+                                 std::int64_t now_ms, const std::function<std::set<std::uint64_t>()>& walk);
+
+  static constexpr std::int64_t kMaxAgeMs = 300000;
+
+ private:
+  std::string root_;
+  std::vector<int> pids_;
+  std::set<std::uint64_t> seen_;
+  std::set<std::uint64_t> own_;
+  std::int64_t at_ = 0;
+  bool valid_ = false;
+};
+
+/* Every uid on the Uid: line of /proc/PID/status (real, effective, saved,
+   filesystem). */
+std::set<std::uint32_t> status_uids(const std::string& status_text);
 
 /* The soft rule (D169): never kill the process itself. */
 bool soft_target(const Hit& h, bool is_protected, bool threaded_not_allowed);

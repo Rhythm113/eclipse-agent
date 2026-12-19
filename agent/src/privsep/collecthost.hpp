@@ -100,6 +100,9 @@ class CollectHost {
   /* On the broker's loop: starts or restarts the child, notices its end,
      reaps finished programs, refreshes the allowlist. */
   void poll(std::int64_t now_ms);
+  /* When poll() starts the child again (mono ms), or INT64_MAX while it
+     runs; the broker sleeps no longer than this (Phase 26). */
+  std::int64_t restart_due();
   pid_t pid();
   bool running() { return pid() > 0; }
 

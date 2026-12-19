@@ -5,6 +5,10 @@
  * Endpoint, fingerprint, backoff, interval and enrollment response tests.
  */
 
+#include <algorithm>
+#include <limits>
+#include <vector>
+
 #include <nlohmann/json.hpp>
 
 #include "check.hpp"
@@ -62,6 +66,57 @@ TEST_CASE("session: backoff") {
   CHECK(backoff_ms(6, 0.99) <= 75000);
   CHECK(backoff_ms(6, 0.99) > 60000);
   CHECK(backoff_ms(0, 5.0) < 1250);
+}
+
+TEST_CASE("session: loop wait, every combination of a boundary grid") {
+  /* docs/research/phase26-proofs.md P2. Over every combination of the
+     offsets below (deadlines before, at and after now, around the 50 ms
+     restart floor and the 2000 ms beat):
+     W1 0 <= w <= kLoopMaxMs;
+     W2 the loop is never late: w is at most each bound;
+     W3 it never wakes early: w equals the smallest bound (or the beat);
+     W4 no busy loop: when every deadline is after now, w >= 1. */
+  const std::int64_t now = 1000000000;
+  const std::int64_t M = std::numeric_limits<std::int64_t>::max();
+  const std::vector<std::int64_t> off{-100000, -1, 0, 1, 49, 50, 51, 99, 100, 101, 1999, 2000, 2001, 100000};
+  std::vector<std::int64_t> dues{M};
+  for (auto o : off) dues.push_back(now + o);
+  std::uint64_t cases = 0, w1 = 0, w2 = 0, w3 = 0, w4 = 0;
+  for (auto d : off)
+    for (auto s : off)
+      for (int net = 0; net < 3; ++net) /* up, lost but alive, down */
+        for (auto ns : off)
+          for (auto cd : dues)
+            for (auto bd : dues) {
+              LoopClock c;
+              c.now = now;
+              c.next_drain = now + d;
+              c.next_status = now + s;
+              c.net_up = net == 0;
+              c.net_alive = net == 1;
+              c.net_next_start = now + ns;
+              c.collect_due = cd;
+              c.bpf_due = bd;
+              const std::int64_t w = loop_wait(c);
+              ++cases;
+              std::vector<std::int64_t> bound{kLoopMaxMs, std::max<std::int64_t>(0, std::min(d, s))};
+              if (net == 1) bound.push_back(kLoopReapMs);
+              if (net == 2) bound.push_back(std::max<std::int64_t>(0, ns));
+              for (auto due : {cd, bd})
+                if (due != M) bound.push_back(std::max<std::int64_t>(kLoopRestartMinMs, due - now));
+              if (w < 0 || w > kLoopMaxMs) ++w1;
+              for (auto b : bound)
+                if (w > b) ++w2;
+              if (w != *std::min_element(bound.begin(), bound.end())) ++w3;
+              const bool all_later = d > 0 && s > 0 && (net != 2 || ns > 0) && (cd == M || cd > now) &&
+                                     (bd == M || bd > now);
+              if (all_later && w < 1) ++w4;
+            }
+  CHECK(cases > 1000000);
+  CHECK_EQ(w1, 0u);
+  CHECK_EQ(w2, 0u);
+  CHECK_EQ(w3, 0u);
+  CHECK_EQ(w4, 0u);
 }
 
 TEST_CASE("session: interval clamping") {

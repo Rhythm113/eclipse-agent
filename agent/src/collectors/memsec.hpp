@@ -74,6 +74,12 @@ class MemsecCollector : public Collector {
   bool stretchable() const override { return true; }
   std::int64_t first_delay_ms() const override { return 15000; }
   void tick(std::int64_t wall_ms, Sink& sink) override;
+  /* How many fd folders the scans walked (tests). */
+  std::uint64_t fd_walks() const { return fd_walks_; }
+  /* Every process's fds are walked at least this often: a socket handed
+     to a process that was not walked, or closed by one of several holders,
+     is seen within this time at the latest. */
+  static constexpr std::int64_t kFullLookMs = std::int64_t{6} * 3600 * 1000;
 
  private:
   struct Key {
@@ -114,8 +120,12 @@ class MemsecCollector : public Collector {
   /* Phase 26b: what a scan learned of each process, kept while its start
      time and name stay the same, so the next scan asks the broker only
      about new processes (exe and fd links of other users go through it).
-     The listening sockets a process holds are reused while the host's
-     set of listening sockets is unchanged. */
+     Phase 26 criterion 3: the listening sockets a process holds are
+     reused while each of them is still listening (a DHCP client's
+     recreated socket walks only that process again, not every process as
+     with the host-wide set before); a listening socket that no known
+     process holds and that was not unowned after the last full look walks
+     every reused process again. */
   struct PidSeen {
     std::uint64_t start = 0;
     std::string comm;
@@ -125,7 +135,15 @@ class MemsecCollector : public Collector {
     std::vector<std::uint64_t> listen_inodes;
   };
   std::map<int, PidSeen> pid_seen_;
-  std::string listen_sig_;
+  /* Listening sockets no visible process held after the last full look
+     (another pid namespace, the kernel). */
+  std::set<std::uint64_t> unowned_;
+  /* The listening sockets of the last scan, and when every process was
+     last walked (docs/research/phase26-proofs.md, P3). */
+  std::set<std::uint64_t> prev_listen_;
+  std::int64_t full_at_ = 0;
+  bool full_done_ = false;
+  std::uint64_t fd_walks_ = 0;
   std::string last_sig_;
 };
 

@@ -23,6 +23,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <thread>
@@ -278,6 +279,11 @@ bool BpfHost::call(const std::string& op, const json& args, json& resp, std::vec
     close_all(got);
   }
   return true;
+}
+
+std::int64_t BpfHost::restart_due() {
+  std::lock_guard<std::mutex> lk(mu_);
+  return pid_ > 0 ? std::numeric_limits<std::int64_t>::max() : next_start_;
 }
 
 void BpfHost::poll() {

@@ -25,6 +25,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 
 #include "collectors/audit.hpp"
@@ -215,6 +216,11 @@ CollectHost::~CollectHost() {
 pid_t CollectHost::pid() {
   std::lock_guard<std::mutex> lk(mu_);
   return pid_;
+}
+
+std::int64_t CollectHost::restart_due() {
+  std::lock_guard<std::mutex> lk(mu_);
+  return pid_ > 0 ? std::numeric_limits<std::int64_t>::max() : next_start_;
 }
 
 void CollectHost::prepare_dir() {

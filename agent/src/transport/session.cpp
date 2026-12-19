@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <limits>
 #include <chrono>
 #include <random>
 
@@ -61,7 +62,7 @@ using nlohmann::json;
 
 /* The broker's own events, action results, the master file; 2 s since
    Phase 26b. */
-constexpr std::int64_t kDrainMs = 2000;
+constexpr std::int64_t kDrainMs = kLoopMaxMs;
 /* The status file, the agent pids and the broker's inventory keys (written
    only when they changed); 15 s since Phase 26b, 5 s before. */
 constexpr std::int64_t kStatusMs = 15000;
@@ -71,6 +72,8 @@ constexpr std::size_t kConnHighWater = 1u << 20;
 constexpr std::size_t kMaxCommandIdLen = 64;
 /* Net that stays up this long resets the restart backoff. */
 constexpr std::int64_t kNetStableMs = 60000;
+/* Net that closed its channel is killed if it has not exited by then. */
+constexpr std::int64_t kNetReapGraceMs = 5000;
 
 std::int64_t mono_ms() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -148,6 +151,17 @@ Intervals clamp_intervals(int heartbeat_sec, int metrics_sec, int inventory_sec)
   out.metrics_ms = clamp_sec(metrics_sec, 1, 3600, d.metrics_ms);
   out.inventory_ms = clamp_sec(inventory_sec, 60, 86400, d.inventory_ms);
   return out;
+}
+
+std::int64_t loop_wait(const LoopClock& c) {
+  std::int64_t w = std::clamp<std::int64_t>(std::min(c.next_drain, c.next_status) - c.now, 0, kLoopMaxMs);
+  if (!c.net_up) {
+    w = c.net_alive ? std::min(w, kLoopReapMs) : std::min<std::int64_t>(w, std::max<std::int64_t>(0, c.net_next_start - c.now));
+  }
+  for (const std::int64_t due : {c.collect_due, c.bpf_due}) {
+    if (due != std::numeric_limits<std::int64_t>::max()) w = std::min(w, std::max<std::int64_t>(due - c.now, kLoopRestartMinMs));
+  }
+  return w;
 }
 
 Session::Session(Config cfg, enroll::Identity id, std::string conf_text)
@@ -554,6 +568,7 @@ void Session::net_gone(const std::string& why, std::int64_t now) {
   net_.reset();
   net_alive_.store(false);
   net_pid_ = -1;
+  net_lost_at_ = 0;
   net_phase_ = "down";
   net_queued_ = 0;
   ++net_restarts_;
@@ -575,6 +590,13 @@ void Session::check_net(std::int64_t now) {
       if (!net_error_.empty()) why += " (" + net_error_ + ")";
       net_gone(why, now);
     }
+  }
+  /* A net that closed its channel but keeps running (hung, or not the
+     agent any more) would keep the loop waking every kLoopReapMs. */
+  if (!net_ && net_pid_ > 0 && net_lost_at_ != 0 && now - net_lost_at_ >= kNetReapGraceMs) {
+    log::warn("privsep: net closed its channel but did not exit; killing it");
+    ::kill(net_pid_, SIGKILL);
+    net_lost_at_ = 0;
   }
   if (!net_ && net_pid_ < 0 && now >= net_next_start_) start_net(now);
 }
@@ -827,11 +849,24 @@ int Session::run(const std::atomic<bool>& stop) {
       ::kill(net_pid_, SIGKILL);
     }
 
-    /* Phase 26b: the loop sleeps until its next beat (at most a second);
-       net, the SSH channels and collect's thread wake it when they have
-       something. It used to wake every 250 ms. */
-    std::int64_t wait = std::clamp<std::int64_t>(std::min(next_drain_, next_status_) - now, 0, 1000);
-    if (!net_) wait = std::min<std::int64_t>(wait, std::max<std::int64_t>(0, net_next_start_ - now));
+    /* Phase 26b: the loop sleeps until its next beat; net, the SSH
+       channels and collect's thread wake it when they have something. It
+       used to wake every 250 ms, then (26b) at least every second. Since
+       Phase 26 criterion 3 the beat (kDrainMs) is the longest sleep, and a
+       child's restart time ends it sooner: collect's end wakes the loop
+       through its server thread and net's shows on its socket, so only a
+       restart waits for the clock. A net that closed its channel and has
+       not exited is looked at every kLoopReapMs (check_net ends it). */
+    LoopClock lc;
+    lc.now = now;
+    lc.next_drain = next_drain_;
+    lc.next_status = next_status_;
+    lc.net_up = net_ != nullptr;
+    lc.net_alive = !net_ && net_pid_ > 0;
+    lc.net_next_start = net_next_start_;
+    if (collect_) lc.collect_due = collect_->restart_due();
+    if (bpf_) lc.bpf_due = bpf_->restart_due();
+    const std::int64_t wait = loop_wait(lc);
 
     std::vector<pollfd> pfds;
     std::vector<std::uint16_t> ids;
@@ -850,7 +885,7 @@ int Session::run(const std::atomic<bool>& stop) {
       ids.push_back(cid);
     }
     if (wake_fd_ >= 0) pfds.push_back({wake_fd_, POLLIN, 0});
-    const int r = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), static_cast<int>(std::min<std::int64_t>(wait, 1000)));
+    const int r = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), static_cast<int>(wait));
     if (wake_fd_ >= 0 && r > 0 && (pfds.back().revents & POLLIN)) {
       std::uint64_t n = 0;
       (void)!::read(wake_fd_, &n, sizeof n);
@@ -879,9 +914,11 @@ int Session::run(const std::atomic<bool>& stop) {
         if (!net_) break;
       }
       if (io != privsep::Channel::Io::Ok && net_) {
-        /* Its exit is reaped by check_net; until then nothing goes to it. */
+        /* Its exit is reaped by check_net; until then nothing goes to it.
+           A net still running kNetReapGraceMs later is killed. */
         if (link_active()) link_lost();
         net_.reset();
+        net_lost_at_ = now;
         net_alive_.store(false);
         net_phase_ = "down";
       }

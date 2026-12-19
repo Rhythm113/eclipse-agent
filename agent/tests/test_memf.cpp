@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <random>
 #include <set>
 #include <cstdio>
 #include <cstdlib>
@@ -1822,6 +1823,201 @@ TEST_CASE("memf enforcer blocks") {
   broken.load(0);
   CHECK_EQ(broken.blocks(), 0u);
   std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("memf agent peers cache") {
+  /* Phase 26 criterion 3: the fd walk of the agent's processes is reused
+     until a pid or a candidate socket changes, or it is too old. */
+  memf::PeerCache c;
+  const std::vector<int> pids{10, 20, 30};
+  const std::int64_t t = 1000000;
+  CHECK(!c.fresh("/proc", pids, {1, 2}, t));
+  c.store("/proc", pids, {1, 2, 3}, {2}, t);
+  CHECK(c.fresh("/proc", pids, {1, 2, 3}, t + 30000));
+  CHECK(c.fresh("/proc", pids, {1, 3}, t + 30000)); /* a socket closed */
+  CHECK(c.fresh("/proc", pids, {}, t + 30000));
+  CHECK(!c.fresh("/proc", pids, {1, 2, 4}, t + 30000));        /* a new socket: a reconnect? */
+  CHECK(!c.fresh("/proc", {10, 20, 31}, {1, 2}, t + 30000));  /* a restarted child */
+  CHECK(!c.fresh("/other", pids, {1, 2}, t + 30000));
+  CHECK(!c.fresh("/proc", pids, {1, 2}, t + memf::PeerCache::kMaxAgeMs));
+  CHECK(!c.fresh("/proc", pids, {1, 2}, t - 1)); /* a clock that went back */
+  CHECK_EQ(c.own().size(), std::size_t{1});
+  CHECK_EQ(*c.own().begin(), std::uint64_t{2});
+
+  const auto u = memf::status_uids("Name:\teclipse-agent\nUmask:\t0077\nUid:\t996\t996\t996\t996\nGid:\t993\t993\t993\t993\n");
+  CHECK_EQ(u.size(), std::size_t{1});
+  CHECK(u.count(996) == 1);
+  const auto v = memf::status_uids("Uid:\t0\t0\t0\t0\nUid:\t5\t5\t5\t5\n");
+  CHECK(v.size() == 1 && v.count(0) == 1);
+  CHECK(memf::status_uids("Name:\tx\n").empty());
+  CHECK(memf::status_uids("Uid:\t1000\t0\t1000\t0\n").size() == 2);
+}
+
+TEST_CASE("memf agent peers cache: fresh() over every small case") {
+  /* docs/research/phase26-proofs.md P1: fresh is exactly "same root, same
+     pids, 0 <= age < kMaxAgeMs, and every candidate was seen", over all
+     seen and candidate subsets of four inodes, two roots, two pid lists
+     and the ages around both ends. */
+  const std::int64_t t = 5000000, A = memf::PeerCache::kMaxAgeMs;
+  const std::vector<std::int64_t> ages{-1, 0, 1, A - 1, A, A + 1};
+  const std::vector<std::vector<int>> pl{{1, 2}, {1, 3}};
+  auto subset = [](int m) {
+    std::set<std::uint64_t> s;
+    for (int i = 0; i < 4; ++i)
+      if (m & (1 << i)) s.insert(static_cast<std::uint64_t>(i + 1));
+    return s;
+  };
+  std::uint64_t bad = 0, n = 0;
+  for (int sm = 0; sm < 16; ++sm) {
+    memf::PeerCache c;
+    for (int cm = 0; cm < 16; ++cm) CHECK(!c.fresh("/proc", pl[0], subset(cm), t)); /* never before a walk */
+    c.store("/proc", pl[0], subset(sm), {}, t);
+    for (int cm = 0; cm < 16; ++cm)
+      for (const char* root : {"/proc", "/x"})
+        for (const auto& p : pl)
+          for (auto a : ages) {
+            const auto seen = subset(sm), cand = subset(cm);
+            const bool want = std::string(root) == "/proc" && p == pl[0] && a >= 0 && a < A &&
+                              std::includes(seen.begin(), seen.end(), cand.begin(), cand.end());
+            ++n;
+            if (c.fresh(root, p, cand, t + a) != want) ++bad;
+          }
+  }
+  CHECK_EQ(n, 16u * 16u * 2u * 2u * 6u);
+  CHECK_EQ(bad, 0u);
+}
+
+TEST_CASE("memf agent peers: a model with colliding socket inodes") {
+  /* docs/research/phase26-proofs.md P1. Random runs over a host where the
+     agent (pids 10 and 20, uids 0 and 996), an attacker (uid 1000) and
+     another root process open and close TCP sockets, a child restarts
+     and the clock moves. In half the runs inodes come from a space of 5
+     values, so they collide as after a 32-bit wrap, live ones included.
+     S1 no attacker or orphan (inode 0) connection ever passes;
+     S2 with unique inodes, only the agent's connections pass;
+     L1 with unique inodes, every agent connection passes;
+     L2 always: a connection the agent held at the last walk passes, and
+        the last walk is younger than kMaxAgeMs;
+     E1 nothing changed and the walk is young: no new walk. */
+  struct Sock {
+    std::uint64_t inode;
+    std::uint32_t uid;
+    int who; /* 0 agent, 1 attacker, 2 another root process, 3 orphan */
+    std::string remote;
+    int opened_step;
+  };
+  std::uint64_t s1 = 0, s2 = 0, l1 = 0, l2 = 0, l2age = 0, e1 = 0, steps = 0, walks_total = 0;
+  for (int run = 0; run < 400; ++run) {
+    std::mt19937 rng(static_cast<unsigned>(run * 7919 + 1));
+    const bool wrap = run % 2 == 1;
+    std::uint64_t next_ino = 100;
+    auto ino = [&]() -> std::uint64_t { return wrap ? 1 + rng() % 5 : next_ino++; };
+    std::vector<Sock> socks;
+    int name = 0, net_pid = 20;
+    std::int64_t now = 1000000;
+    memf::PeerCache cache;
+    int walks = 0, last_walk_step = -1;
+    std::int64_t last_walk_at = 0;
+    for (int step = 0; step < 80; ++step) {
+      const int op = static_cast<int>(rng() % 9);
+      bool changed = true;
+      auto close_one = [&](int who) {
+        std::vector<std::size_t> idx;
+        for (std::size_t i = 0; i < socks.size(); ++i)
+          if (socks[i].who == who) idx.push_back(i);
+        if (idx.empty()) {
+          changed = false;
+          return;
+        }
+        socks.erase(socks.begin() + static_cast<long>(idx[rng() % idx.size()]));
+      };
+      switch (op) {
+        case 0: socks.push_back({ino(), rng() % 2 ? 0u : 996u, 0, "10.0.0." + std::to_string(++name), step}); break;
+        case 1: close_one(0); break;
+        case 2: socks.push_back({ino(), 1000u, 1, "66.6.6." + std::to_string(++name), step}); break;
+        case 3: close_one(1); break;
+        case 4: socks.push_back({ino(), 0u, 2, "192.0.2." + std::to_string(++name), step}); break;
+        case 5: close_one(2); break;
+        case 6: /* an orphan: never a candidate, so it is no change to the cache (E1) */
+          socks.push_back({0, 996u, 3, "0.0.0." + std::to_string(++name), step});
+          changed = false;
+          break;
+        case 7: { /* net restarts: its sockets go with it */
+          ++net_pid;
+          std::vector<Sock> keep;
+          for (auto& s : socks)
+            if (!(s.who == 0 && s.uid == 996)) keep.push_back(s);
+          socks = keep;
+          break;
+        }
+        default: changed = false; break;
+      }
+      static const std::int64_t adv[] = {0, 1000, 30000, 120000, 299999, 300000, 400000};
+      now += adv[rng() % 7];
+      std::vector<actions::TcpConn> conns;
+      for (const auto& s : socks) {
+        actions::TcpConn c;
+        c.inode = s.inode;
+        c.uid = s.uid;
+        c.remote = s.remote;
+        conns.push_back(c);
+      }
+      const std::vector<int> pids{10, net_pid};
+      const int before = walks;
+      const bool young = last_walk_step >= 0 && now - last_walk_at < memf::PeerCache::kMaxAgeMs;
+      auto out = cache.peers("/proc", pids, conns, {0u, 996u}, now, [&] {
+        ++walks;
+        last_walk_step = step;
+        last_walk_at = now;
+        std::set<std::uint64_t> own;
+        for (const auto& s : socks)
+          if (s.who == 0) own.insert(s.inode);
+        return own;
+      });
+      ++steps;
+      const std::set<std::string> got(out.begin(), out.end());
+      std::set<std::string> agent;
+      for (const auto& s : socks)
+        if (s.who == 0) agent.insert(s.remote);
+      for (const auto& r : got) {
+        if (r.rfind("66.", 0) == 0 || r.rfind("0.0.0.", 0) == 0) ++s1;
+        if (!wrap && !agent.count(r)) ++s2;
+      }
+      if (!wrap && got != agent) ++l1;
+      for (const auto& s : socks)
+        if (s.who == 0 && s.opened_step <= last_walk_step && !got.count(s.remote)) ++l2;
+      if (now - last_walk_at >= memf::PeerCache::kMaxAgeMs) ++l2age;
+      if (!changed && young && walks != before) ++e1;
+    }
+    walks_total += static_cast<std::uint64_t>(walks);
+  }
+  CHECK_EQ(steps, 400u * 80u);
+  CHECK(walks_total < steps); /* the cache is used */
+  CHECK_EQ(s1, 0u);
+  CHECK_EQ(s2, 0u);
+  CHECK_EQ(l1, 0u);
+  CHECK_EQ(l2, 0u);
+  CHECK_EQ(l2age, 0u);
+  CHECK_EQ(e1, 0u);
+
+  /* No uid readable: every call walks and checks the inode only. */
+  memf::PeerCache c;
+  int w = 0;
+  actions::TcpConn a;
+  a.inode = 7;
+  a.uid = 996;
+  a.remote = "10.0.0.1";
+  actions::TcpConn z = a;
+  z.inode = 0;
+  z.remote = "0.0.0.1";
+  for (int i = 0; i < 3; ++i) {
+    auto o = c.peers("/proc", {1}, {a, z}, {}, 1000 + i, [&] {
+      ++w;
+      return std::set<std::uint64_t>{7, 0};
+    });
+    CHECK(o.size() == 1 && o[0] == "10.0.0.1");
+  }
+  CHECK_EQ(w, 3);
 }
 
 TEST_CASE("memf collector network hits without a pid") {

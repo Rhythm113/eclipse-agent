@@ -54,6 +54,9 @@ class BpfHost {
             std::string& err, int timeout_ms = 5000, const std::vector<int>& send_fds = {});
   /* Starts the child when it is down and its backoff has passed (D303). */
   void poll();
+  /* When poll() starts the child again (mono ms), or INT64_MAX while it
+     runs; the broker sleeps no longer than this (Phase 26). */
+  std::int64_t restart_due();
   /* Counts the starts of the child. */
   std::uint64_t generation() const { return gen_.load(); }
   /* D313: a new channel for collect; bpf takes the other end. -1 with err

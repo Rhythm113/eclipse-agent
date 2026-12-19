@@ -19,8 +19,10 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <thread>
 
 #include "collectors/collector.hpp"
@@ -374,27 +376,110 @@ std::vector<std::string> Enforcer::own_peers() {
   return agent_peers(proc_root_);
 }
 
-std::vector<std::string> agent_peers(const std::string& proc_root) {
+bool PeerCache::fresh(const std::string& root, const std::vector<int>& pids, const std::set<std::uint64_t>& cand,
+                      std::int64_t now_ms) const {
+  if (!valid_ || root != root_ || pids != pids_ || now_ms < at_ || now_ms - at_ >= kMaxAgeMs) return false;
+  /* A socket that closed only leaves the set; a new one may be the
+     agent's (a reconnect), so it needs a walk. */
+  return std::includes(seen_.begin(), seen_.end(), cand.begin(), cand.end());
+}
+
+void PeerCache::store(std::string root, std::vector<int> pids, std::set<std::uint64_t> cand,
+                      std::set<std::uint64_t> own, std::int64_t now_ms) {
+  root_ = std::move(root);
+  pids_ = std::move(pids);
+  seen_ = std::move(cand);
+  own_ = std::move(own);
+  at_ = now_ms;
+  valid_ = true;
+}
+
+std::vector<std::string> PeerCache::peers(const std::string& root, const std::vector<int>& pids,
+                                          const std::vector<actions::TcpConn>& conns,
+                                          const std::set<std::uint32_t>& uids, std::int64_t now_ms,
+                                          const std::function<std::set<std::uint64_t>()>& walk) {
   std::vector<std::string> out;
-  std::vector<actions::TcpConn> conns;
-  std::string err;
-  if (!actions::tcp_dump(conns, err)) return out;
-  /* Every agent process: the link lives in net since the split (D314). */
-  std::set<std::uint64_t> own;
-  for (int pid : privops::agent_pids()) {
-    std::vector<std::pair<int, std::string>> links;
-    if (!privops::proc_fd_links(proc_root, pid, links)) continue;
-    for (const auto& l : links) {
-      const std::string& v = l.second;
-      std::uint64_t ino = 0;
-      if (v.size() > 9 && v.rfind("socket:[", 0) == 0 && v.back() == ']' &&
-          collectors::parse_u64(std::string_view(v).substr(8, v.size() - 9), ino))
-        own.insert(ino);
-    }
+  if (uids.empty()) {
+    valid_ = false;
+    const std::set<std::uint64_t> own = walk();
+    for (const auto& c : conns)
+      if (c.inode != 0 && own.count(c.inode)) out.push_back(c.remote);
+    return out;
+  }
+  std::set<std::uint64_t> cand;
+  for (const auto& c : conns)
+    if (c.inode != 0 && uids.count(c.uid)) cand.insert(c.inode);
+  if (!fresh(root, pids, cand, now_ms)) {
+    std::set<std::uint64_t> own = walk();
+    store(root, pids, std::move(cand), std::move(own), now_ms);
   }
   for (const auto& c : conns)
-    if (own.count(c.inode)) out.push_back(c.remote);
+    if (c.inode != 0 && uids.count(c.uid) && own_.count(c.inode)) out.push_back(c.remote);
   return out;
+}
+
+std::set<std::uint32_t> status_uids(const std::string& status_text) {
+  std::set<std::uint32_t> out;
+  for (const auto line : collectors::lines(status_text)) {
+    if (line.rfind("Uid:", 0) != 0) continue;
+    for (const auto w : collectors::words(line.substr(4))) {
+      std::uint64_t u = 0;
+      if (collectors::parse_u64(w, u) && u <= 0xffffffffu) out.insert(static_cast<std::uint32_t>(u));
+    }
+    break;
+  }
+  return out;
+}
+
+namespace {
+
+std::mutex g_peer_mu;
+PeerCache g_peer_cache;
+
+std::int64_t steady_ms() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+}
+
+std::vector<std::string> agent_peers(const std::string& proc_root) {
+  std::vector<actions::TcpConn> conns;
+  std::string err;
+  if (!actions::tcp_dump(conns, err)) return {};
+  /* Every agent process: the link lives in net since the split (D314). */
+  std::vector<int> pids = privops::agent_pids();
+  std::sort(pids.begin(), pids.end());
+  /* Phase 26 (criterion 3): the walk below asks the broker for the fd
+     list of every other agent process, and refresh_egress runs it every
+     30 s. It is walked again only when the pids changed, when a TCP socket
+     owned by one of the agent's uids appeared that the last walk did not
+     see (a reconnect), or after PeerCache::kMaxAgeMs. The uids come from
+     status: the children are not dumpable, so /proc/PID belongs to root. */
+  std::set<std::uint32_t> uids;
+  for (int pid : pids) {
+    if (auto st = fs::read_file(proc_root + "/" + std::to_string(pid) + "/status", 16384)) {
+      for (auto u : status_uids(*st)) uids.insert(u);
+    }
+  }
+  auto walk = [&] {
+    std::set<std::uint64_t> own;
+    for (int pid : pids) {
+      std::vector<std::pair<int, std::string>> links;
+      if (!privops::proc_fd_links(proc_root, pid, links)) continue;
+      for (const auto& l : links) {
+        const std::string& v = l.second;
+        std::uint64_t ino = 0;
+        if (v.size() > 9 && v.rfind("socket:[", 0) == 0 && v.back() == ']' &&
+            collectors::parse_u64(std::string_view(v).substr(8, v.size() - 9), ino))
+          own.insert(ino);
+      }
+    }
+    return own;
+  };
+  const std::int64_t now = steady_ms();
+  std::lock_guard<std::mutex> lk(g_peer_mu);
+  return g_peer_cache.peers(proc_root, pids, conns, uids, now, walk);
 }
 
 bool Enforcer::apply(std::int64_t now_ms, std::string& err) {

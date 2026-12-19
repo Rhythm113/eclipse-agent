@@ -70,6 +70,27 @@ struct Intervals {
 /* Applies server supplied seconds within sane bounds. */
 Intervals clamp_intervals(int heartbeat_sec, int metrics_sec, int inventory_sec);
 
+/* The broker loop's clock (Phase 26 criterion 3). All times are
+   monotonic ms; a restart time of INT64_MAX means that child is running. */
+inline constexpr std::int64_t kLoopMaxMs = 2000;   /* the beat, kDrainMs */
+inline constexpr std::int64_t kLoopReapMs = 100;   /* net lost its channel, not yet reaped */
+inline constexpr std::int64_t kLoopRestartMinMs = 50;
+struct LoopClock {
+  std::int64_t now = 0;
+  std::int64_t next_drain = 0;
+  std::int64_t next_status = 0;
+  bool net_up = true;      /* the channel to net is open */
+  bool net_alive = false;  /* no channel, but the net process is not reaped yet */
+  std::int64_t net_next_start = 0;
+  std::int64_t collect_due = INT64_MAX;
+  std::int64_t bpf_due = INT64_MAX;
+};
+/* How long the loop may sleep: until the first thing it must do, at most
+   kLoopMaxMs; a child's restart at least kLoopRestartMinMs away; while net
+   is lost but not reaped, kLoopReapMs (docs/research/phase26-proofs.md,
+   P2). */
+std::int64_t loop_wait(const LoopClock& c);
+
 class Session {
  public:
   /* conf_text: the text of agent.conf, which the collect process parses
@@ -172,6 +193,7 @@ class Session {
   std::size_t net_queued_ = 0;
   std::int64_t net_started_ = 0;
   std::int64_t net_next_start_ = 0;
+  std::int64_t net_lost_at_ = 0; /* when the channel to net closed, 0 when not */
   std::int64_t next_status_ = 0;
   int net_failures_ = 0;
   std::uint64_t net_restarts_ = 0;

@@ -356,12 +356,43 @@ void MemsecCollector::scan_binaries(std::int64_t wall_ms, Sink& sink, json& sect
     if (auto t = fs::read_file(p(std::string("/proc/net/") + proto), 16u << 20)) parse_listen_table(*t, proto, sockets);
   }
 
-  std::string listen_sig;
-  for (const auto& [ino, s] : sockets) listen_sig += std::to_string(ino) + ",";
-  const bool same_listen = listen_sig == listen_sig_;
+  /* The listening sockets among a process's fds (exe and fd links of
+     another user come from the broker in collect, D314). */
+  auto walk_fds = [&](int pid, PidSeen& cur) {
+    cur.listen_inodes.clear();
+    cur.socks_known = false;
+    ++fd_walks_;
+    std::vector<std::pair<int, std::string>> links;
+    if (!privops::proc_fd_links(p("/proc"), pid, links)) return;
+    cur.socks_known = true;
+    std::size_t n = 0;
+    for (const auto& link : links) {
+      if (++n > kMaxFdsPerProcess) break;
+      const std::string& target = link.second;
+      if (target.size() < 9 || target.compare(0, 8, "socket:[") != 0 || target.back() != ']') continue;
+      std::uint64_t ino = 0;
+      if (!parse_u64(std::string_view(target).substr(8, target.size() - 9), ino)) continue;
+      if (sockets.count(ino)) cur.listen_inodes.push_back(ino);
+    }
+  };
+  auto add_listen = [&](Binary& b, const PidSeen& cur) {
+    for (const auto ino : cur.listen_inodes) {
+      auto s = sockets.find(ino);
+      if (s == sockets.end()) continue;
+      b.listen.insert(s->second.proto + "/" + std::to_string(s->second.port));
+      if (!s->second.loopback) b.exposed = true;
+    }
+  };
 
   std::map<Key, Binary> bins;
   std::map<int, PidSeen> seen;
+  std::vector<int> kept; /* reused processes whose fds were not walked */
+  /* A full look walks every process (kFullLookMs; a clock that went back
+     also forces one). */
+  const bool full = !full_done_ || wall_ms < full_at_ || wall_ms - full_at_ >= kFullLookMs;
+  /* A new listening socket held by a new process: its creator may be a
+     kept process that forked it (socket activation, a pre-fork server). */
+  bool new_by_new = false;
   const pid_t self = ::getpid();
   for (const auto& name : list_dir(p("/proc"))) {
     if (!all_digits(name)) continue;
@@ -430,33 +461,76 @@ void MemsecCollector::scan_binaries(std::int64_t wall_ms, Sink& sink, json& sect
         break;
       }
     }
-    if (!sockets.empty() && !(reuse && same_listen && cur.socks_known)) {
-      cur.listen_inodes.clear();
-      cur.socks_known = false;
-      std::vector<std::pair<int, std::string>> links;
-      if (privops::proc_fd_links(p("/proc"), pid, links)) {
-        cur.socks_known = true;
-        std::size_t n = 0;
-        for (const auto& link : links) {
-          if (++n > kMaxFdsPerProcess) break;
-          const std::string& target = link.second;
-          if (target.size() < 9 || target.compare(0, 8, "socket:[") != 0 || target.back() != ']') continue;
-          std::uint64_t ino = 0;
-          if (!parse_u64(std::string_view(target).substr(8, target.size() - 9), ino)) continue;
-          if (sockets.count(ino)) cur.listen_inodes.push_back(ino);
+    if (!sockets.empty()) {
+      bool walk = full || !(reuse && cur.socks_known);
+      for (const auto ino : cur.listen_inodes) {
+        if (!sockets.count(ino)) walk = true; /* one it held went: recreated, or closed */
+      }
+      if (walk) {
+        walk_fds(pid, cur);
+        if (!reuse) {
+          for (const auto ino : cur.listen_inodes) {
+            if (!prev_listen_.count(ino)) new_by_new = true;
+          }
         }
+      } else {
+        kept.push_back(pid);
       }
     }
-    for (const auto ino : cur.listen_inodes) {
-      auto s = sockets.find(ino);
-      if (s == sockets.end()) continue;
-      b.listen.insert(s->second.proto + "/" + std::to_string(s->second.port));
-      if (!s->second.loopback) b.exposed = true;
-    }
+    add_listen(b, cur);
     if (seen.size() < 65536) seen.emplace(pid, std::move(cur));
   }
+  /* A listening socket no known process holds is new (or moved to a
+     process that was kept): every kept process is walked once more. */
+  auto held = [&] {
+    std::set<std::uint64_t> h;
+    for (const auto& [pid, s] : seen) h.insert(s.listen_inodes.begin(), s.listen_inodes.end());
+    return h;
+  };
+  std::set<std::uint64_t> holders = held();
+  bool unknown = false;
+  for (const auto& [ino, s] : sockets) {
+    if (!holders.count(ino) && !unowned_.count(ino)) {
+      unknown = true;
+      break;
+    }
+  }
+  if ((unknown || new_by_new) && !kept.empty()) {
+    for (const int pid : kept) {
+      auto it = seen.find(pid);
+      if (it == seen.end()) continue;
+      walk_fds(pid, it->second);
+    }
+    kept.clear();
+    /* The first pass added what the kept processes held before: build
+       every binary's listening set again from what was walked. */
+    for (auto& [k, b] : bins) {
+      b.listen.clear();
+      b.exposed = false;
+    }
+    for (const auto& [pid, s] : seen) {
+      auto bin = bins.find(s.key);
+      if (bin != bins.end()) add_listen(bin->second, s);
+    }
+    holders = held();
+  }
+  if (kept.empty()) {
+    /* Every process was looked at: what is still unowned stays so. */
+    full_at_ = wall_ms;
+    full_done_ = true;
+    unowned_.clear();
+    for (const auto& [ino, s] : sockets) {
+      if (!holders.count(ino)) unowned_.insert(ino);
+    }
+  } else {
+    for (auto it = unowned_.begin(); it != unowned_.end();) {
+      if (sockets.count(*it)) ++it;
+      else it = unowned_.erase(it);
+    }
+  }
+  prev_listen_.clear();
+  for (const auto& [ino, s] : sockets) prev_listen_.insert(ino);
   pid_seen_ = std::move(seen);
-  listen_sig_ = std::move(listen_sig);
 
   /* Forget binaries not seen for a few scans. */
   for (auto it = cache_.begin(); it != cache_.end();) {
