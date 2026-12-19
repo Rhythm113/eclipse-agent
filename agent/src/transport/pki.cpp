@@ -7,6 +7,7 @@
 
 #include "transport/pki.hpp"
 
+#include <openssl/asn1.h>
 #include <openssl/bio.h>
 #include <openssl/ec.h>
 #include <openssl/err.h>
@@ -14,6 +15,7 @@
 #include <openssl/pem.h>
 #include <openssl/x509.h>
 
+#include <ctime>
 #include <memory>
 #include <stdexcept>
 
@@ -175,7 +177,11 @@ bool cert_matches_key(const std::string& cert_pem, const std::string& key_pem, s
     ERR_clear_error();
     return false;
   }
-  if (X509_cmp_current_time(X509_get0_notAfter(cert.get())) <= 0) {
+  /* Only the end of the validity is checked: a certificate whose start is a
+     little ahead of this host's clock is still taken. ASN1_TIME_cmp_time_t
+     returns 1 only when notAfter is later than now (-2 on a bad time); it
+     replaces X509_cmp_current_time, deprecated in OpenSSL 4.0. */
+  if (ASN1_TIME_cmp_time_t(X509_get0_notAfter(cert.get()), std::time(nullptr)) != 1) {
     err = "certificate is already expired";
     return false;
   }

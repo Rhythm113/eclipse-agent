@@ -237,10 +237,24 @@ void CollectHost::prepare_dir() {
   const bool first = !fs::exists(dir_);
   fs::ensure_dir(dir_, 0700);
   (void)::chmod(dir_.c_str(), 0700);
+  /* A file that is gone by now (ENOENT) needs no owner. Other failures are
+     counted and logged once below: collect cannot update such a file. */
+  std::size_t not_owned = 0;
+  int own_errno = 0;
+  std::string own_first;
   auto own = [&](const std::string& p) {
-    if (change_user_) (void)::lchown(p.c_str(), account_.uid, account_.gid);
+    if (!change_user_ || ::lchown(p.c_str(), account_.uid, account_.gid) == 0) return true;
+    const int e = errno;
+    if (e == ENOENT) return true;
+    if (not_owned++ == 0) {
+      own_errno = e;
+      own_first = p;
+    }
+    return false;
   };
-  own(dir_);
+  /* Collect cannot run without its own folder: the caller reports this and
+     tries again later. */
+  if (!own(dir_)) throw std::runtime_error(std::string("cannot give the folder to ") + kCollectUser + ": " + std::strerror(own_errno));
   if (first) {
     /* D316: the collectors' files are copied once; the root originals stay
        for a downgrade. The bundles move. */
@@ -277,6 +291,10 @@ void CollectHost::prepare_dir() {
       if (S_ISDIR(st.st_mode)) stack.push_back(p);
     }
     ::closedir(dp);
+  }
+  if (not_owned > 0) {
+    log::warn("privsep: ", not_owned, " file(s) under ", dir_, " could not be given to ", kCollectUser, ", first ", own_first,
+              ": ", std::strerror(own_errno));
   }
   dir_ready_ = true;
 }

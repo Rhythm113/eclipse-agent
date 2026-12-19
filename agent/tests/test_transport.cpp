@@ -10,6 +10,10 @@
 #include <vector>
 
 #include <nlohmann/json.hpp>
+#include <openssl/bio.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
 
 #include "check.hpp"
 #include "enroll/enroll.hpp"
@@ -54,6 +58,68 @@ TEST_CASE("pki: key, csr and mismatched cert") {
   CHECK(!pki::cert_matches_key("not a cert", kc.key_pem, err));
   CHECK(!err.empty());
   CHECK(!pki::fingerprint_pem("garbage"));
+}
+
+namespace {
+
+/* A certificate for the key in key_pem, valid from now + from_s to now +
+   to_s (seconds), signed by that key. */
+std::string cert_for(const std::string& key_pem, long from_s, long to_s) {
+  BIO* kb = BIO_new_mem_buf(key_pem.data(), static_cast<int>(key_pem.size()));
+  EVP_PKEY* key = kb ? PEM_read_bio_PrivateKey(kb, nullptr, nullptr, nullptr) : nullptr;
+  if (kb) BIO_free(kb);
+  X509* x = X509_new();
+  std::string out;
+  if (key && x) {
+    X509_set_version(x, 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(x), 1);
+    X509_gmtime_adj(X509_getm_notBefore(x), from_s);
+    X509_gmtime_adj(X509_getm_notAfter(x), to_s);
+    X509_set_pubkey(x, key);
+    /* A name of its own: OpenSSL 4.0 returns the certificate's as const. */
+    X509_NAME* n = X509_NAME_new();
+    if (n) {
+      X509_NAME_add_entry_by_txt(n, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>("host-1"), -1, -1, 0);
+      X509_set_subject_name(x, n);
+      X509_set_issuer_name(x, n);
+      X509_NAME_free(n);
+    }
+    const EVP_MD* md = EVP_PKEY_id(key) == EVP_PKEY_ED25519 ? nullptr : EVP_sha256();
+    BIO* ob = BIO_new(BIO_s_mem());
+    if (ob && X509_sign(x, key, md) > 0 && PEM_write_bio_X509(ob, x) == 1) {
+      char* p = nullptr;
+      const long len = BIO_get_mem_data(ob, &p);
+      if (p && len > 0) out.assign(p, static_cast<std::size_t>(len));
+    }
+    if (ob) BIO_free(ob);
+  }
+  if (x) X509_free(x);
+  if (key) EVP_PKEY_free(key);
+  return out;
+}
+
+}
+
+TEST_CASE("pki: a certificate past its end is refused, one not yet started is taken") {
+  auto kc = pki::generate_key_and_csr("host-1");
+  std::string err;
+  const auto valid = cert_for(kc.key_pem, -3600, 3600);
+  const auto expired = cert_for(kc.key_pem, -7200, -3600);
+  const auto ahead = cert_for(kc.key_pem, 600, 7200);
+  CHECK(!valid.empty() && !expired.empty() && !ahead.empty());
+  if (valid.empty() || expired.empty() || ahead.empty()) return;
+  CHECK(pki::cert_matches_key(valid, kc.key_pem, err));
+  err.clear();
+  CHECK(!pki::cert_matches_key(expired, kc.key_pem, err));
+  CHECK_EQ(err, std::string("certificate is already expired"));
+  /* This host's clock may be behind the server's: only the end counts. */
+  err.clear();
+  CHECK(pki::cert_matches_key(ahead, kc.key_pem, err));
+  /* A certificate for another key is refused before its times are read. */
+  auto other = pki::generate_key_and_csr("host-2");
+  err.clear();
+  CHECK(!pki::cert_matches_key(cert_for(other.key_pem, -3600, 3600), kc.key_pem, err));
+  CHECK_EQ(err, std::string("certificate does not match the generated key"));
 }
 
 TEST_CASE("session: backoff") {

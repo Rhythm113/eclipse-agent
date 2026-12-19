@@ -341,7 +341,12 @@ int cmd_deadman(const std::vector<std::string>& args) {
   if (in_collect) {
     /* What this root run wrote stays readable and writable by collect. */
     for (const auto& f : {eclipse::memf::ledger_file(collect_dir), eclipse::memf::deadman_log_file(collect_dir)}) {
-      (void)::fchownat(AT_FDCWD, f.c_str(), cst.st_uid, cst.st_gid, AT_SYMLINK_NOFOLLOW);
+      /* A file this run did not write is not there (ENOENT); any other failure
+         leaves a root-owned file collect cannot update, so it is logged. */
+      if (::fchownat(AT_FDCWD, f.c_str(), cst.st_uid, cst.st_gid, AT_SYMLINK_NOFOLLOW) != 0) {
+        const int e = errno;
+        if (e != ENOENT) eclipse::log::warn("deadman: cannot give ", f, " back to the collect user: ", std::strerror(e));
+      }
     }
   }
   if (r.released || r.parents || r.gone) {

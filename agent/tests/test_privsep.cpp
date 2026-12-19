@@ -17,6 +17,8 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <system_error>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -197,7 +199,8 @@ TEST_CASE("privsep: command key pinned only when the link key signed it") {
   KeyStore en2(dir + "/broker/enroll.json");
   en2.load(link.pk);
   CHECK(en2.key() == cmdkey.pk);
-  std::system(("rm -rf " + dir).c_str());
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
 }
 
 TEST_CASE("privsep: ledger keeps results and forgets old ids") {
@@ -218,7 +221,8 @@ TEST_CASE("privsep: ledger keeps results and forgets old ids") {
   CHECK(!late.find("cmd-1").has_value());
   for (std::size_t i = 0; i < kLedgerMax + 10; ++i) l.record("x" + std::to_string(i), "r", 0, kNow);
   CHECK(l.size() <= kLedgerMax);
-  std::system(("rm -rf " + dir).c_str());
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
 }
 
 TEST_CASE("privsep: batch payloads") {

@@ -407,6 +407,12 @@ std::string ensure_host_key(const std::string& path, std::string& err) {
   } else {
 #ifdef ECLIPSE_OLD_LIBSSH
     const int generated = ssh_pki_generate(SSH_KEYTYPE_ECDSA, 256, &key);
+#elif LIBSSH_VERSION_INT >= SSH_VERSION_INT(0, 12, 0)
+    /* libssh 0.12 (Ubuntu 26.10) deprecates ssh_pki_generate; the new call
+       takes a context, here one with the defaults. */
+    ssh_pki_ctx ctx = ssh_pki_ctx_new();
+    const int generated = ctx ? ssh_pki_generate_key(SSH_KEYTYPE_ED25519, ctx, &key) : SSH_ERROR;
+    if (ctx) ssh_pki_ctx_free(ctx);
 #else
     const int generated = ssh_pki_generate(SSH_KEYTYPE_ED25519, 0, &key);
 #endif

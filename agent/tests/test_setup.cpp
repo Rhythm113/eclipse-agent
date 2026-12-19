@@ -11,6 +11,8 @@
 #include <unistd.h>
 
 #include <cstdlib>
+#include <filesystem>
+#include <system_error>
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <string>
@@ -44,8 +46,8 @@ struct SetupDir {
                           0600);
   }
   ~SetupDir() {
-    const std::string cmd = "rm -rf '" + dir + "'";
-    if (dir.rfind("/tmp/eclipse-setup-", 0) == 0) (void)std::system(cmd.c_str());
+    std::error_code ec;
+    if (dir.rfind("/tmp/eclipse-setup-", 0) == 0) std::filesystem::remove_all(dir, ec);
   }
   SetupDir(const SetupDir&) = delete;
   SetupDir& operator=(const SetupDir&) = delete;
