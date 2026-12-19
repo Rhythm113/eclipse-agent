@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -112,7 +113,13 @@ ClientResult client_login(int fd, const std::string& password, const std::string
         if (n > 0) r.output.append(buf, static_cast<std::size_t>(n));
         if (n == SSH_ERROR) break;
       }
+#if LIBSSH_VERSION_INT >= SSH_VERSION_INT(0, 11, 0)
+      /* libssh 0.11 deprecates ssh_channel_get_exit_status (Ubuntu 26.04 on). */
+      std::uint32_t code = 0;
+      if (ssh_channel_get_exit_state(c, &code, nullptr, nullptr) == SSH_OK) r.exit_status = static_cast<int>(code);
+#else
       r.exit_status = ssh_channel_get_exit_status(c);
+#endif
       ssh_channel_close(c);
     }
     if (c) ssh_channel_free(c);

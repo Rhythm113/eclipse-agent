@@ -419,17 +419,23 @@ TEST_CASE("memsec: listening sockets, a model of processes and sockets") {
      M3 a scan where nothing changed walks no fd folder;
      M4 exact after any scan that walked every process (the second pass
         builds the ports again, even after an unclean change). */
+  /* Three real ELF files with their own inodes (memsec keys a binary by
+     device and inode): copies of this test binary. System tools cannot be
+     used: on Ubuntu 25.10 and later true, false, env, cat and ls are all
+     one multi-call binary (Rust coreutils). */
+  auto root = temp_root("model");
   std::vector<std::string> elf;
   std::set<std::pair<std::uint64_t, std::uint64_t>> ids;
-  for (const char* c : {"/usr/bin/true", "/usr/bin/false", "/usr/bin/env", "/usr/bin/cat", "/usr/bin/ls",
-                        "/bin/true", "/bin/false", "/bin/cat"}) {
+  std::filesystem::create_directories(root + "/elf");
+  for (int b = 0; b < 3; ++b) {
+    const std::string e = root + "/elf/e" + std::to_string(b);
+    std::filesystem::copy_file("/proc/self/exe", e);
     struct stat s {};
-    if (elf.size() < 3 && ::stat(c, &s) == 0 && ids.insert({s.st_dev, s.st_ino}).second) elf.push_back(c);
+    if (::stat(e.c_str(), &s) == 0 && ids.insert({s.st_dev, s.st_ino}).second) elf.push_back(e);
   }
   CHECK_EQ(elf.size(), std::size_t{3});
   if (elf.size() != 3) return;
 
-  auto root = temp_root("model");
   std::vector<std::string> bin;
   for (int b = 0; b < 3; ++b) {
     const std::string path = root + "/bin/b" + std::to_string(b);
