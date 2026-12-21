@@ -366,6 +366,41 @@ bool login_path(std::string_view path) {
   return false;
 }
 
+/* A shell command chained after a separator in the query (PLAN 16.2.4
+   AC27c.6): ";id", "|whoami", "&&uname -a", a newline then "cat /etc/passwd",
+   "`id`". A lone '&' separates query parameters ("&id=5"), so it is not a
+   separator here; the command word must end the query or be followed by a
+   space or another separator, so "?a=1;idx=2" does not match. d is the
+   decoded, lower-cased target. */
+bool shell_chain(std::string_view d) {
+  const auto q = d.find('?');
+  if (q == std::string_view::npos) return false;
+  const std::string_view s = d.substr(q + 1);
+  static constexpr std::string_view kWords[] = {
+      "id",   "whoami", "uname", "cat",  "ls",   "pwd",  "wget",   "curl",     "nc",    "ncat", "bash",
+      "sh",   "zsh",    "dash",  "python", "python3", "perl", "php", "ruby", "busybox", "ping", "sleep",
+      "echo", "env",    "ps",    "netstat", "ifconfig", "chmod", "rm", "nslookup", "telnet", "socat"};
+  for (std::size_t i = 0; i < s.size(); ++i) {
+    std::size_t j; /* set by both branches below; any other byte continues */
+    if (s[i] == ';' || s[i] == '|' || s[i] == '\n' || s[i] == '`') {
+      j = i + 1;
+      if (j < s.size() && s[i] == '|' && s[j] == '|') ++j;
+    } else if (s.compare(i, 2, "&&") == 0) {
+      j = i + 2;
+    } else {
+      continue;
+    }
+    while (j < s.size() && (s[j] == ' ' || s[j] == '\t' || s[j] == '\r' || s[j] == '\n')) ++j;
+    for (auto w : kWords) {
+      if (s.compare(j, w.size(), w) != 0) continue;
+      const std::size_t e = j + w.size();
+      if (e == s.size() || std::string_view(" \t;|&`'\")$<>/\n\r").find(s[e]) != std::string_view::npos)
+        return true;
+    }
+  }
+  return false;
+}
+
 std::string attack_kind(std::string_view target, std::string_view user_agent) {
   auto d = url_decode_lower(target);
   /* Inline comments ("union" slash-star star-slash "select") and runs of
@@ -400,7 +435,7 @@ std::string attack_kind(std::string_view target, std::string_view user_agent) {
               "/bin/bash", "cmd.exe", "powershell", "nc -e", ";id;", "|id;", "&&id", "?cmd=", "&cmd=",
               "allow_url_include", "auto_prepend_file", "eval-stdin.php", "invokefunction", "call_user_func_array",
               "() {"}) ||
-      contains(ua, "() {")) {
+      contains(ua, "() {") || shell_chain(d)) {
     return "cmd_injection";
   }
   if (any(n, {"union select", "union all select", "information_schema", "' or '1'='1", "\" or \"1\"=\"1", " or 1=1",

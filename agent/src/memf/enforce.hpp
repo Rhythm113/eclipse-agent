@@ -83,6 +83,10 @@ bool parse_addr16(std::string_view text, std::uint8_t out[16]);
 bool cidr_contains(const Cidr& c, const std::uint8_t addr[16]);
 /* Loopback, unspecified, link-local or multicast. */
 bool never_block(const std::uint8_t addr[16]);
+/* The cloud metadata address (169.254.169.254 or fd00:ec2::254), D381. */
+bool metadata_addr(const std::uint8_t addr[16]);
+/* The network holds a metadata address. */
+bool cidr_covers_metadata(const Cidr& c);
 
 struct MemfBlock {
   std::string address; /* canonical text; IPv4 without the mapping */

@@ -225,6 +225,18 @@ bool never_block(const std::uint8_t a[16]) {
   return a[0] == 0xff;                                                          /* multicast */
 }
 
+bool metadata_addr(const std::uint8_t a[16]) {
+  static const std::uint8_t v4[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 169, 254, 169, 254};
+  static const std::uint8_t v6[16] = {0xfd, 0, 0x0e, 0xc2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x54};
+  return std::memcmp(a, v4, 16) == 0 || std::memcmp(a, v6, 16) == 0;
+}
+
+bool cidr_covers_metadata(const Cidr& c) {
+  std::uint8_t a[16];
+  return (parse_addr16("169.254.169.254", a) && cidr_contains(c, a)) ||
+         (parse_addr16("fd00:ec2::254", a) && cidr_contains(c, a));
+}
+
 std::string memf_nft_script(const std::vector<MemfBlock>& blocks, std::int64_t now_ms) {
   std::string v4, v6;
   for (const auto& b : blocks) {

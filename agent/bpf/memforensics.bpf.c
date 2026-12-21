@@ -282,6 +282,7 @@ static __u64 (*mf_ktime_boot)(void) = (void *)125;
 #define MF_IPPROTO_TCP 6
 #define MF_PROT_WRITE 0x2
 #define MF_PROT_EXEC 0x4
+#define MF_MAP_ANONYMOUS 0x20 /* the same value on x86_64 and aarch64 */
 #define MF_VM_WRITE 0x2
 #define MF_VM_EXEC 0x4
 #define MF_VM_GROWSDOWN 0x100
@@ -1077,7 +1078,16 @@ static __always_inline int on_mprotect(void *ctx, struct vm_area_struct *vma, un
 
 /* S1 through mmap: anonymous memory mapped writable and executable. Any
    anonymous or memfd executable mapping makes the process's ranges
-   incomplete, as its address is not known here (D166). */
+   incomplete, as its address is not known here (D166).
+
+   Anonymous is told by MAP_ANONYMOUS, not by file == NULL alone (PLAN
+   16.2.3 F1): in an LSM program the verifier types the file argument as a
+   trusted pointer that is never NULL and removed the whole anonymous path
+   as dead code, so tier A never saw S1 through mmap. flags is a plain
+   scalar it cannot prune. On the mmap syscall path file is NULL exactly
+   when MAP_ANONYMOUS is set; an anonymous huge-page mapping has a hugetlbfs
+   file and MAP_ANONYMOUS, and is anonymous memory too. The !file test stays
+   for the kprobe tier and other callers. */
 static __always_inline int on_mmap(void *ctx, struct file *file, unsigned long prot, unsigned long flags,
                                    const int fv, const int can_deny) {
   if (!(prot & MF_PROT_EXEC)) return 0;
@@ -1086,7 +1096,8 @@ static __always_inline int on_mmap(void *ctx, struct file *file, unsigned long p
   __u32 tgid = bpf_get_current_pid_tgid() >> 32;
   if (tgid == c->self_tgid) return 0;
   struct task_struct *t = (struct task_struct *)bpf_get_current_task();
-  if (file) {
+  const int anon = (flags & MF_MAP_ANONYMOUS) != 0 || !file;
+  if (!anon) {
     char n[8] = {};
     bpf_probe_read_kernel_str(n, sizeof(n), BPF_CORE_READ(file, f_path.dentry, d_name.name));
     if (starts(n, "memfd:", 6)) {
@@ -1817,6 +1828,15 @@ static __always_inline struct mf_hit *eg_begin(__u32 hook) {
  * accepted allowlist, refused. A connection that goes ahead is remembered
  * by socket cookie so its first payload is read (S7).
  */
+/* The cloud metadata address, 16 bytes (IPv4 mapped): 169.254.169.254
+   (AWS, GCP, Azure, most clouds) or fd00:ec2::254 (AWS IPv6). D381. */
+static __always_inline int metadata_addr(const __u8 *a) {
+  __u32 w[4];
+  __builtin_memcpy(w, a, 16);
+  if (w[0] == 0 && w[1] == 0 && w[2] == bpf_htonl(0xffff)) return w[3] == bpf_htonl(0xa9fea9fe);
+  return w[0] == bpf_htonl(0xfd000ec2) && w[1] == 0 && w[2] == 0 && w[3] == bpf_htonl(0x254);
+}
+
 static __always_inline int eg_connect(struct bpf_sock_addr *ctx, const int v6, const int withpid) {
   if (ctx->type != MF_SOCK_STREAM) return 1;
   struct mf_cfg *c = config();
@@ -1840,15 +1860,18 @@ static __always_inline int eg_connect(struct bpf_sock_addr *ctx, const int v6, c
     __builtin_memcpy(k.data + 20, &ip, 4);
   }
   if (loopback(MF_AF_INET6, k.data + 8)) return 1;
+  /* D381: a web worker's connection to the cloud metadata address is S11
+     whatever the allowlist or a passed network says. */
+  const int meta = metadata_addr(k.data + 8);
   struct eg_net_key nk = {};
   nk.prefixlen = 128;
   __builtin_memcpy(nk.addr, k.data + 8, 16);
   __u8 *nf = bpf_map_lookup_elem(&eg_nets, &nk);
   __u8 nflags = nf ? *nf : 0;
-  if (nflags & EG_NET_PASS) return 1;
+  if ((nflags & EG_NET_PASS) && !meta) return 1;
   __u16 port = bpf_ntohs((__u16)ctx->user_port);
   k.prefixlen = 192;
-  struct eg_ports *pp = bpf_map_lookup_elem(&eg_allow, &k);
+  struct eg_ports *pp = meta ? 0 : bpf_map_lookup_elem(&eg_allow, &k);
   int ok = 0;
   if (pp) {
     __u32 n = pp->n;

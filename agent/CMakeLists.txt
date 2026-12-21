@@ -191,6 +191,7 @@ add_library(eclipse_agent_core STATIC
   src/memf/enforce.cpp
   src/memf/scanner.cpp
   src/memf/control.cpp
+  src/memf/learned.cpp
   src/collectors/memf.cpp
   src/ssh/master.cpp
   src/setup/dbprep.cpp
@@ -367,7 +368,7 @@ endif()
 set(ECLIPSE_FUZZ_TARGETS
   fuzz_frame fuzz_elf fuzz_config fuzz_http fuzz_crash fuzz_logs fuzz_procfs
   fuzz_web_status fuzz_smart fuzz_binlog fuzz_pgoutput fuzz_sql fuzz_payload fuzz_scripts
-  fuzz_dns fuzz_ws fuzz_memforensics fuzz_privsep fuzz_ringbuf fuzz_bpfreq fuzz_collectreq fuzz_runargv)
+  fuzz_dns fuzz_ws fuzz_memforensics fuzz_privsep fuzz_ringbuf fuzz_bpfreq fuzz_collectreq fuzz_runargv fuzz_learned)
 
 if(ECLIPSE_BUILD_FUZZ OR ECLIPSE_FUZZ_STANDALONE)
   if(ECLIPSE_BUILD_FUZZ AND NOT ECLIPSE_FUZZ_STANDALONE AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")

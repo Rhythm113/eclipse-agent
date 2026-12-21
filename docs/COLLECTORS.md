@@ -1058,7 +1058,7 @@ reverse shells and privilege jumps at the moment they happen, freezes the
 process, collects evidence and, in enforce mode, cuts it off.
 
 - **Files:** `collectors/memf.hpp`, `memf.cpp`, `src/memf/` (probe, engine,
-  scanner, enforce, control, bundle), `bpf/memforensics.bpf.c`,
+  scanner, enforce, control, bundle, learned), `bpf/memforensics.bpf.c`,
   `bpf/memf_events.h`.
 - **Lane:** Memf, its own thread. Always registered; mode `off` turns it off.
 - **Timing:** every 1 s, first run after 1.5 s. It also runs as soon as its
@@ -1072,8 +1072,9 @@ process, collects evidence and, in enforce mode, cuts it off.
 | `freeze_max_ms` | 250 | 20-5000 | longest a process stays stopped |
 | `max_dump_bytes` | 65536 | 0-1048576 | memory copied around the fault |
 | `max_actions_per_minute` | 10 | 1-1000 | |
-| `scan_interval_sec` | 5 | 1-3600 | tier C /proc scan |
+| `scan_interval_sec` | 5 | 1-3600 | tier C /proc scan; 3 times as long (at least 15 s) from load level 2, 6 times (at least 30 s) at level 3; it never stops |
 | `block_ttl_sec` | 900 | 10-86400 | network block lifetime (the inventory shows at least 60) |
+| `learn_days` | 14 | 0-90 | how long each program and web service learns its destinations and child programs (see When it acts) |
 | `allow_cidrs` | `[]` | | never blocked |
 | `protected` | `[]` | names up to 15 bytes, no `/` | processes never frozen or killed |
 | `jit` | `[]` | absolute paths | runtimes allowed to make memory executable |
@@ -1081,7 +1082,7 @@ process, collects evidence and, in enforce mode, cuts it off.
 | `web_users` | `www-data`, `nginx`, `apache`, `http`, `tomcat`, `tomcat9`, `tomcat10` | | |
 | `kill_threaded` | `[]` | | multi-threaded programs that may still be killed |
 | `payload_skip_cidrs` | `[]` | | destinations whose first bytes are not checked |
-| `egress_allow` | `[]` | lines `SERVICE DEST[/LEN] [PORT,PORT]` | per-service destination allowlist |
+| `egress_allow` | `[]` | lines `SERVICE DEST[/LEN] [PORT,PORT]` | per-service destination allowlist; `SERVICE` is the systemd unit without `.service` (`php8.3-fpm`), a line naming no attached service is logged once as a warning; the cloud metadata address (169.254.169.254, fd00:ec2::254) is never allowed |
 | `under_load` | `keep` | `keep`, `shadow` | drop to shadow when the agent is overloaded |
 | `shadow_level` | 2 | 1-3 | load level for `under_load: shadow` |
 | `shadow_on_auto` | false | | |
@@ -1118,11 +1119,26 @@ process, collects evidence and, in enforce mode, cuts it off.
 | S10 | ptrace, process_vm_writev or io_uring by a web worker | medium |
 | S11 | a connection outside the service's egress allowlist | egress |
 
-- **When it acts:** any high signal (S2, S3, S4, S9), or a weaker signal in
-  the same process tree within 30 s followed by an outbound connect, or S8
-  followed by S5.
+- **When it acts:** any high signal (S2, S3, S4, S9), or a combination: a
+  weaker signal in the same process tree within 30 s followed by an outbound
+  connect to a destination new for the program, S8 followed by S5, or a web
+  worker running a program its web service never ran.
+- **Learned behaviour:** per program (executable path) the destinations it
+  connects to after a weak signal and those of its web service's egress (S11);
+  per web service (systemd unit) the programs its workers run (the S8 program
+  and, for `sh -c`, the first word of each command in the string). A
+  destination is the remote port and the /24 (IPv4) or /48 (IPv6). Each learns
+  for `learn_days` from when it is first seen; while learning nothing
+  combines except a connection to the cloud metadata address or from a
+  program in `/tmp`, `/var/tmp`, `/dev/shm` or a memfd. After learning, a new
+  destination or program combines. The kernel combines weak-then-connect on its
+  own; for a learned destination the agent takes that back and resumes what
+  the kernel froze. Kept in `state_dir/learned.json` (at most 2048 programs of
+  256 destinations, 64 services of 512 programs; when full, anything unknown is
+  new).
 - **Tier C scan:** S1 in web-descended processes (JIT runtimes excepted), S4,
-  S5, and S9 for root processes descended from a web user. Up to 2048
+  S5, and S9 for root processes descended from a web user. It slows down under
+  load but never stops. Up to 2048
   processes, lineage depth 16, each finding once per process and signal.
 
 **What happens on a hit**
@@ -1146,7 +1162,9 @@ process, collects evidence and, in enforce mode, cuts it off.
 4. The process is resumed within `freeze_max_ms`.
 
 - At most 3 full collections per program and signal set in 5 min; the rest are
-  summed up in `memf.rate_limited`. 20 bundles a minute for hits that do not
+  summed up in `memf.rate_limited`. An exec hit is keyed by the program run
+  and, for S8, the shape of its command line (digits folded), not by the
+  caller. 20 bundles a minute for hits that do not
   act. At load level 2 the memory dump is cut to 16 KiB.
 
 **Events** (category `memforensics`)
@@ -1168,7 +1186,10 @@ process, collects evidence and, in enforce mode, cuts it off.
   `frozen_ms`, `protected`, `would`, `enforce`, `load_shadow`,
   `configured_mode`, `load_level`, `service_name`, `tree`,
   `exe {path, sha256, copy}`, and `bundle {id, sha256, size, truncated}` or
-  `bundle_error`.
+  `bundle_error`. An S8 exec adds `cmdline` (at most 512 bytes); a hit judged
+  against the learned behaviour adds `learned` (`destination`, `state`
+  learning, known, new or full, `new_destination`, `reason`, `web_service`,
+  `children`, `children_state`, `new_programs`, `kernel_combo_taken_back`).
 - Egress hits (S7, S11) have `pid` 0 and name the service, destination and
   port.
 - The load guard, not this collector, sends `memf.mode` (category `memf`,
@@ -1177,8 +1198,10 @@ process, collects evidence and, in enforce mode, cuts it off.
 
 **Inventory `memforensics`:** `mode`, `configured_mode`, `control`, `tier`,
 `load_shadow`, `load_reason`, `enforce`, the probe details (`flavour`,
-`hooks`, `egress`) or, at tier C, `reason`, `audit`, `audit_rules` and
-`scan_interval_sec`; also `web_users`, `protected`, `unclean_stop`,
+`hooks`, `egress`) or, at tier C, `reason`, `audit`, `audit_rules`,
+`scan_interval_sec` and `scan_every_sec` (the interval in force); also
+`learned` (counts, `store_full`, `kernel_combos_taken_back` and up to 64 entries
+of each list), `web_users`, `protected`, `unclean_stop`,
 `kernel.unprivileged_bpf_disabled` and 27 `counts`.
 
 **Metrics:** none.

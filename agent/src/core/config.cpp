@@ -362,6 +362,7 @@ void parse_memforensics(const json& j, MemforensicsOptions& out) {
   get_i("max_actions_per_minute", 1, 1000, out.max_actions_per_minute);
   get_i("scan_interval_sec", 1, 3600, out.scan_interval_sec);
   get_i("block_ttl_sec", 10, 86400, out.block_ttl_sec);
+  get_i("learn_days", 0, 90, out.learn_days);
   get_l("allow_cidrs", out.allow_cidrs);
   get_l("protected", out.protected_names);
   get_l("jit", out.jit);

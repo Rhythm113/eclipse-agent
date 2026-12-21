@@ -273,6 +273,7 @@ struct MemforensicsOptions {
   int max_actions_per_minute = 10;  /* freezes on weak-signal combinations */
   int scan_interval_sec = 5;        /* the tier C /proc scanner */
   int block_ttl_sec = 900;          /* enforce blocks of remote addresses */
+  int learn_days = 14;              /* learned behaviour: how long a program learns (D398) */
   std::vector<std::string> allow_cidrs; /* never blocked by enforce */
   std::vector<std::string> protected_names; /* never frozen ("protected") */
   std::vector<std::string> jit;     /* allowed JIT runtimes, absolute paths */

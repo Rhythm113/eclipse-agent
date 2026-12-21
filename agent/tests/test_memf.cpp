@@ -186,6 +186,9 @@ MemforensicsOptions test_options() {
   MemforensicsOptions o;
   o.web_users = {"nobody"};
   o.freeze_max_ms = 2000; /* sanitizer builds are slow */
+  /* No learning period (27c.2): what is not in the learned lists is new, as
+     the tests of combinations expect. The learning tests set their own. */
+  o.learn_days = 0;
   return o;
 }
 
@@ -392,6 +395,31 @@ TEST_CASE("memf judge") {
   CHECK(memf::judge(MF_S9, 0, 0, false).high == MF_S9);
   CHECK(memf::judge(MF_S3, 0, 0, false).act);
   CHECK(memf::judge(MF_S4, 0, 0, false).act);
+}
+
+TEST_CASE("memf command line text and rate-limit shape") {
+  using namespace std::string_literals;
+  CHECK_EQ(memf::cmdline_text("sh\0-c\0ping -c 1 127.0.0.1;id\0"s, 512), std::string("sh -c ping -c 1 127.0.0.1;id"));
+  CHECK_EQ(memf::cmdline_text("a\tb\x7f"s, 512), std::string("a?b?"));
+  CHECK_EQ(memf::cmdline_text("abcdef", 3), std::string("abc..."));
+  CHECK_EQ(memf::cmdline_text("", 10), std::string());
+  /* Other numbers, same shape; another command, another shape. */
+  CHECK_EQ(memf::command_shape("convert /tmp/php123.png -resize 64x64 /tmp/out7.png"),
+           memf::command_shape("convert /tmp/php98765.png -resize 128x128 /tmp/out1.png"));
+  CHECK(memf::command_shape("sh -c ping -c 1 127.0.0.1;id") != memf::command_shape("sh -c cat /etc/passwd"));
+  CHECK_EQ(memf::command_shape(std::string(500, 'a')).size(), 160u);
+}
+
+TEST_CASE("memf tier C scan slows under load but never stops") {
+  /* PLAN 16.2.4 AC27c.3 (F8). */
+  CHECK_EQ(memf::scan_interval_sec(5, 0), 5);
+  CHECK_EQ(memf::scan_interval_sec(5, 1), 5);
+  CHECK_EQ(memf::scan_interval_sec(5, 2), 15);
+  CHECK_EQ(memf::scan_interval_sec(5, 3), 30);
+  CHECK_EQ(memf::scan_interval_sec(10, 2), 30);
+  CHECK_EQ(memf::scan_interval_sec(10, 3), 60);
+  CHECK_EQ(memf::scan_interval_sec(0, 0), 1);
+  CHECK_EQ(memf::scan_interval_sec(-4, 3), 30);
 }
 
 TEST_CASE("memf outbound and connect address") {
@@ -1155,9 +1183,14 @@ TEST_CASE("memf collector freezes collects and resumes") {
   s8.path = "/bin/sh";
   c->handle_hit(s8, 'B', 1700000007000, sink);
   CHECK_EQ(seen.marks.size(), 1u);
-  ev = of_type(drain_events(sink), "rce.suspect");
+  /* No learning period here (test_options): a service that never ran sh
+     now runs it, which combines (27c.2). The learning case is its own test. */
+  ev = of_type(drain_events(sink), "rce.intercepted");
   CHECK_EQ(ev.size(), 1u);
-  if (!ev.empty()) CHECK(ev[0].fields["signals"] == json::array({"S8"}));
+  if (!ev.empty()) {
+    CHECK(ev[0].fields["signals"] == json::array({"S8"}));
+    CHECK(ev[0].fields["learned"]["new_programs"] == json::array({"sh"}));
+  }
   s8.path = "/usr/bin/convert";
   c->handle_hit(s8, 'B', 1700000008000, sink);
   CHECK(drain_events(sink).empty());
@@ -1378,15 +1411,19 @@ TEST_CASE("memf collector tier C audit") {
     if (!saddr.empty()) c->handle_audit(1306, head + "saddr=" + saddr, 1700000001000, sink);
     c->handle_audit(1320, head, 1700000001000, sink);
   };
-  /* A web worker runs a shell: S8 (the agent decides it in tier C). */
+  /* A web worker runs a shell: S8 (the agent decides it in tier C). No
+     learning period here (test_options), so a service that never ran it
+     combines (27c.2). */
   feed(1, "arch=c000003e syscall=59 success=yes exit=0 a0=1 a1=2 a2=3 ppid=1 pid=" + pid +
               " uid=65534 euid=65534 comm=\"sh\" exe=\"/usr/bin/dash\" key=\"eclipse_memf\"");
-  auto ev = of_type(drain_events(sink), "rce.suspect");
+  auto ev = of_type(drain_events(sink), "rce.intercepted");
   CHECK_EQ(ev.size(), 1u);
   if (!ev.empty()) {
     CHECK(ev[0].fields["signals"] == json::array({"S8"}));
     CHECK_EQ(ev[0].fields["tier"].get<std::string>(), std::string("C"));
+    CHECK(ev[0].fields["learned"].contains("new_programs"));
   }
+  CHECK(child.state() != 'T');
   /* Not our key: ignored. */
   feed(2, "arch=c000003e syscall=59 success=yes exit=0 pid=" + pid + " uid=65534 euid=65534 comm=\"sh\" "
           "exe=\"/tmp/x\" key=\"other\"");
@@ -1637,6 +1674,24 @@ TEST_CASE("memf enforce helpers") {
   for (const char* s : {"203.0.113.9", "10.0.0.1", "2001:db8::1"}) {
     CHECK(memf::parse_addr16(s, a));
     CHECK(!memf::never_block(a));
+  }
+
+  /* D381: the cloud metadata address. */
+  for (const char* s : {"169.254.169.254", "fd00:ec2::254"}) {
+    CHECK(memf::parse_addr16(s, a));
+    CHECK(memf::metadata_addr(a));
+  }
+  for (const char* s : {"169.254.169.253", "169.254.170.2", "fd00:ec2::253", "10.0.0.1", "::ffff:0:0"}) {
+    CHECK(memf::parse_addr16(s, a));
+    CHECK(!memf::metadata_addr(a));
+  }
+  for (const char* s : {"169.254.169.254", "169.254.0.0/16", "0.0.0.0/0", "fd00:ec2::/32", "::/0"}) {
+    CHECK(memf::parse_cidr(s, c));
+    CHECK(memf::cidr_covers_metadata(c));
+  }
+  for (const char* s : {"10.0.0.0/8", "169.254.170.0/24", "2001:db8::/32"}) {
+    CHECK(memf::parse_cidr(s, c));
+    CHECK(!memf::cidr_covers_metadata(c));
   }
 
   memf::Hit h;
@@ -2087,6 +2142,210 @@ TEST_CASE("memf collector rate limit") {
   /* The bucket refills: one more after the window. */
   c->handle_hit(hit_for(child.pid, MF_HOOK_MMAP, MF_S1), 'B', t + 400000, sink);
   CHECK_EQ(of_type(drain_events(sink), "rce.suspect").size(), 1u);
+  c.reset();
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("memf collector rate limit keys exec hits by the program run") {
+  /* PLAN 16.2.3 F3: one caller (sh) running many programs must not share
+     one bucket, or three harmless commands hide the next ones. */
+  const std::string dir = temp_dir();
+  Sink sink;
+  FakeProbe::Seen seen;
+  auto o = test_options();
+  o.mode = "shadow";
+  auto c = started(o, dir, sink, &seen);
+  drain_events(sink);
+  Child child;
+  const std::int64_t t = 1700000200000;
+  auto run = [&](const std::string& path, std::int64_t at) {
+    auto h = hit_for(child.pid, MF_HOOK_EXEC, MF_S5);
+    h.comm = "sh";
+    h.path = path;
+    c->handle_hit(h, 'B', at, sink);
+  };
+  for (int i = 0; i < 5; ++i) run("/tmp/p27-a", t + i);
+  CHECK_EQ(of_type(drain_events(sink), "rce.suspect").size(), 3u);
+  /* The same caller running another program: its own bucket. */
+  for (int i = 0; i < 3; ++i) run("/tmp/p27-b", t + 10 + i);
+  CHECK_EQ(of_type(drain_events(sink), "rce.suspect").size(), 3u);
+  CHECK_EQ(c->counts().rate_limited, 2u);
+  c.reset();
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("memf learned: destinations, command programs and the store") {
+  /* PLAN 16.2.4 27c.2 (D394, D396 to D398). */
+  std::uint8_t a[16];
+  CHECK(memf::parse_addr16("203.0.113.9", a));
+  CHECK_EQ(memf::dest_key(a, 443), std::string("203.0.113.0/24:443"));
+  CHECK(memf::parse_addr16("2001:db8:1:2::5", a));
+  CHECK_EQ(memf::dest_key(a, 5432), std::string("2001:db8:1::/48:5432"));
+
+  using V = std::vector<std::string>;
+  CHECK(memf::command_programs("sh -c ping -c 1 127.0.0.1;id") == V({"ping", "id"}));
+  CHECK(memf::command_programs("sh -c -- curl -s -m 2 http://169.254.169.254/x; echo ran-$?") == V({"curl", "echo"}));
+  CHECK(memf::command_programs("/bin/sh -c cd /tmp && git init -q lab-git && FOO=1 /usr/bin/convert a b") ==
+        V({"cd", "git", "convert"}));
+  CHECK(memf::command_programs("sh -c -- cp /bin/sh /tmp/dpkg; /tmp/dpkg -c 'id; echo x'; rm -f /tmp/dpkg") ==
+        V({"cp", "dpkg", "echo", "rm"}));
+  CHECK(memf::command_programs("sh -c echo $(whoami) `uname`") == V({"echo", "whoami", "uname"}));
+  CHECK(memf::command_programs("python3 -c print(1)").empty());
+  CHECK(memf::command_programs("sh /tmp/x.sh").empty());
+  CHECK(memf::command_programs("").empty());
+
+  memf::LearnLimits lim;
+  lim.programs = 2;
+  lim.dests = 2;
+  memf::Learned l(lim);
+  l.set_learn_ms(1000);
+  const std::int64_t t = 1700000000000;
+  CHECK(l.destination("/usr/bin/java", "10.0.0.0/24:443", t) == memf::Seen::Learning);
+  CHECK(l.destination("/usr/bin/java", "10.0.1.0/24:5432", t + 500) == memf::Seen::Learning);
+  CHECK(l.destination("/usr/bin/java", "10.0.2.0/24:80", t + 600) == memf::Seen::Learning); /* over the bound */
+  CHECK(l.full());
+  CHECK(l.destination("/usr/bin/java", "10.0.0.0/24:443", t + 1000) == memf::Seen::Known);
+  CHECK(l.destination("/usr/bin/java", "10.0.2.0/24:80", t + 1000) == memf::Seen::New);
+  CHECK(l.destination("/usr/bin/curl", "10.0.0.0/24:443", t + 2000) == memf::Seen::Learning); /* its own period */
+  CHECK(l.destination("/usr/bin/nc", "10.0.0.0/24:443", t + 2000) == memf::Seen::Full);
+  CHECK(memf::is_new(memf::Seen::Full));
+  CHECK(!memf::is_new(memf::Seen::Learning));
+
+  std::vector<std::string> unknown;
+  CHECK(l.children("php8.3-fpm", {"sh", "convert"}, t, unknown) == memf::Seen::Learning);
+  CHECK(l.children("php8.3-fpm", {"sh", "convert"}, t + 5000, unknown) == memf::Seen::Known);
+  CHECK(unknown.empty());
+  CHECK(l.children("php8.3-fpm", {"sh", "ping", "id"}, t + 5000, unknown) == memf::Seen::New);
+  CHECK(unknown == V({"ping", "id"}));
+
+  /* No learning period: everything not in the lists is new. */
+  memf::Learned z;
+  z.set_learn_ms(0);
+  CHECK(z.destination("/usr/bin/java", "10.0.0.0/24:443", t) == memf::Seen::New);
+
+  /* Round trip, and bad input changes nothing. */
+  const std::string text = l.serialize();
+  memf::Learned r;
+  r.set_learn_ms(1000);
+  std::string err;
+  CHECK(r.parse(text, err));
+  CHECK(r.destination("/usr/bin/java", "10.0.1.0/24:5432", t + 9000) == memf::Seen::Known);
+  CHECK(!r.parse("[]", err));
+  CHECK(!r.parse("{\"version\":2}", err));
+  CHECK(!r.parse("{\"version\":1,\"programs\":{\"/x\":{\"first\":-5,\"items\":[]}}}", err));
+  CHECK(!r.parse("{\"version\":1,\"programs\":{\"/x\":{\"first\":1,\"items\":[1]}}}", err));
+  CHECK(!r.parse("not json", err));
+  CHECK(r.destination("/usr/bin/java", "10.0.1.0/24:5432", t + 9000) == memf::Seen::Known);
+  const auto s = r.summary(t + 9000, 1, 1);
+  CHECK_EQ(s["programs"].get<int>(), 2);
+  CHECK_EQ(s["destinations"].size(), 1u);
+  CHECK_EQ(s["destinations"][0]["items"].size(), 1u);
+}
+
+TEST_CASE("memf collector combines only with a new destination after learning") {
+  /* PLAN 16.2.4 AC27c.8: a weak signal then a connect to a learned
+     destination is not a combination (and the kernel's is taken back); a
+     new destination and the metadata address are. */
+  const std::string dir = temp_dir();
+  Child child;
+  const std::string exe = std::filesystem::read_symlink("/proc/" + std::to_string(child.pid) + "/exe").string();
+  json store = json::object();
+  store["version"] = 1;
+  store["programs"][exe]["first"] = 0;
+  store["programs"][exe]["items"] = json::array({"203.0.113.0/24:443"});
+  fs::write_file_atomic(fs::join(dir, "learned.json"), store.dump(), 0600);
+  Sink sink;
+  FakeProbe::Seen seen;
+  auto o = test_options();
+  o.mode = "shadow";
+  auto c = started(o, dir, sink, &seen);
+  drain_events(sink);
+  auto connect = [&](const char* addr, std::uint16_t port) {
+    auto h = hit_for(child.pid, MF_HOOK_CONNECT, 0);
+    h.prior = MF_S1;
+    h.flags = MF_F_ACT | MF_F_COMBO; /* what the kernel says without the lists */
+    set_v4(h, addr, port);
+    return h;
+  };
+  const std::int64_t t = 1700000300000;
+  /* A connect carries no signal of its own: taken back, nothing to send. */
+  c->handle_hit(connect("203.0.113.9", 443), 'B', t, sink);
+  auto ev = drain_events(sink);
+  CHECK(of_type(ev, "rce.intercepted").empty());
+  CHECK(of_type(ev, "rce.suspect").empty());
+  CHECK_EQ(c->counts().intercepted, 0u);
+  c->handle_hit(connect("198.51.100.7", 443), 'B', t + 1, sink);
+  auto in = of_type(drain_events(sink), "rce.intercepted");
+  CHECK_EQ(in.size(), 1u);
+  if (!in.empty()) CHECK(in[0].fields["learned"]["new_destination"].get<bool>());
+  c->handle_hit(connect("169.254.169.254", 80), 'B', t + 70000, sink);
+  in = of_type(drain_events(sink), "rce.intercepted");
+  CHECK_EQ(in.size(), 1u);
+  if (!in.empty()) CHECK_EQ(in[0].fields["learned"]["reason"].get<std::string>(), std::string("metadata"));
+  c.reset();
+  /* The lists were saved at the stop. */
+  CHECK(fs::read_file(fs::join(dir, "learned.json"), 1u << 20).has_value());
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("memf collector web child programs: learned, then new") {
+  /* PLAN 16.2.4 AC27c.8: S8 combines only with a program the service never
+     ran, once its learning period is over. */
+  const std::string dir = temp_dir();
+  Child child;
+  Sink sink;
+  FakeProbe::Seen seen;
+  auto o = test_options();
+  o.mode = "shadow";
+  o.learn_days = 1;
+  auto c = started(o, dir, sink, &seen);
+  drain_events(sink);
+  auto s8 = [&](const char* path) {
+    auto h = hit_for(child.pid, MF_HOOK_EXEC, 0);
+    h.flags = MF_F_S8_CAND | MF_F_WEB;
+    h.path = path;
+    return h;
+  };
+  const std::int64_t t = 1700000500000, day = 86400000;
+  c->handle_hit(s8("/bin/sh"), 'B', t, sink); /* learning */
+  auto ev = drain_events(sink);
+  CHECK(of_type(ev, "rce.intercepted").empty());
+  CHECK_EQ(of_type(ev, "rce.suspect").size(), 1u);
+  c->handle_hit(s8("/bin/sh"), 'B', t + 2 * day, sink); /* learned */
+  ev = drain_events(sink);
+  CHECK(of_type(ev, "rce.intercepted").empty());
+  auto su = of_type(ev, "rce.suspect");
+  CHECK_EQ(su.size(), 1u);
+  if (!su.empty()) CHECK_EQ(su[0].fields["learned"]["children_state"].get<std::string>(), std::string("known"));
+  c->handle_hit(s8("/usr/bin/curl"), 'B', t + 2 * day + 1, sink); /* never run */
+  auto in = of_type(drain_events(sink), "rce.intercepted");
+  CHECK_EQ(in.size(), 1u);
+  if (!in.empty()) CHECK(in[0].fields["learned"]["new_programs"] == json::array({"curl"}));
+  c.reset();
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("memf collector learning: nothing combines but the D377 cases") {
+  const std::string dir = temp_dir();
+  Child child;
+  Sink sink;
+  FakeProbe::Seen seen;
+  auto o = test_options();
+  o.mode = "shadow";
+  o.learn_days = 14;
+  auto c = started(o, dir, sink, &seen);
+  drain_events(sink);
+  auto connect = [&](const char* addr, std::uint16_t port) {
+    auto h = hit_for(child.pid, MF_HOOK_CONNECT, 0);
+    h.prior = MF_S1;
+    set_v4(h, addr, port);
+    return h;
+  };
+  const std::int64_t t = 1700000400000;
+  c->handle_hit(connect("198.51.100.7", 443), 'B', t, sink);
+  CHECK(of_type(drain_events(sink), "rce.intercepted").empty());
+  c->handle_hit(connect("169.254.169.254", 80), 'B', t + 1, sink);
+  CHECK_EQ(of_type(drain_events(sink), "rce.intercepted").size(), 1u);
   c.reset();
   std::filesystem::remove_all(dir);
 }

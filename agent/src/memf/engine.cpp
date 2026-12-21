@@ -8,8 +8,12 @@
 #include "memf/engine.hpp"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <unistd.h>
+
+#include <cerrno>
 
 #include <algorithm>
 #include <cstring>
@@ -284,6 +288,41 @@ Verdict judge(std::uint32_t signals, std::uint32_t prior, std::uint32_t flags, b
   return v;
 }
 
+std::string cmdline_text(std::string_view raw, std::size_t max) {
+  while (!raw.empty() && raw.back() == '\0') raw.remove_suffix(1);
+  std::string out;
+  out.reserve(std::min(raw.size(), max));
+  for (char c : raw) {
+    if (out.size() >= max) {
+      out += "...";
+      break;
+    }
+    const auto u = static_cast<unsigned char>(c);
+    out.push_back(c == '\0' ? ' ' : (u < 0x20 || u == 0x7f) ? '?' : c);
+  }
+  return out;
+}
+
+std::string command_shape(std::string_view cmdline) {
+  std::string out;
+  for (char c : cmdline) {
+    if (out.size() >= 160) break;
+    if (c >= '0' && c <= '9') {
+      if (out.empty() || out.back() != '#') out.push_back('#');
+      continue;
+    }
+    out.push_back(c);
+  }
+  return out;
+}
+
+int scan_interval_sec(int configured_sec, int load_level) {
+  const int base = std::max(1, configured_sec);
+  if (load_level >= 3) return std::max(30, base * 6);
+  if (load_level == 2) return std::max(15, base * 3);
+  return base;
+}
+
 bool kthread_name(std::string_view s) {
   return starts_with(s, "kworker/") || starts_with(s, "migration/") || starts_with(s, "ksoftirqd/") ||
          starts_with(s, "kthreadd") || starts_with(s, "rcu_") || starts_with(s, "watchdog/") ||
@@ -529,11 +568,26 @@ bool auth_chain_name(std::string_view comm) {
 
 namespace {
 
-/* The text of one small /proc file, or "" when it cannot be read. */
+/* The text of one small /proc file, or "" when it cannot be read. Plain
+   read(2): an ifstream throws from basic_filebuf::underflow when the read
+   fails, and a /proc read fails with ESRCH when the process exits in
+   between, which stopped the whole scan (PLAN 16.2.3 F9). */
 std::string read_small(const std::string& path) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) return {};
-  std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return {};
+  std::string text;
+  char buf[4096];
+  for (;;) {
+    const ssize_t n = ::read(fd, buf, sizeof buf);
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0) {
+      text.clear();
+      break;
+    }
+    if (n == 0 || text.size() + static_cast<std::size_t>(n) > (1u << 20)) break;
+    text.append(buf, static_cast<std::size_t>(n));
+  }
+  ::close(fd);
   return text;
 }
 

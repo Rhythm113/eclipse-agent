@@ -36,6 +36,7 @@
 
 #include <openssl/crypto.h>
 #include <fcntl.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <signal.h>
 #include <termios.h>
@@ -641,6 +642,16 @@ int main(int argc, char** argv) {
   /* Phase 26c: two malloc arenas for every agent process, so freed
      memory of many threads does not stay in arenas of their own. */
   eclipse::profile::limit_arenas();
+  {
+    /* The broker starts its children with execveat(fd, "", AT_EMPTY_PATH);
+       kernels before 6.x name such a process after the fd number ("4" on
+       18.04, PLAN 16.2.3 F9), which confuses admins and anything keyed on
+       the name. */
+    char comm[17] = {};
+    if (::prctl(PR_GET_NAME, comm, 0, 0, 0) == 0 && comm[0] != '\0' &&
+        std::strspn(comm, "0123456789") == std::strlen(comm))
+      ::prctl(PR_SET_NAME, "eclipse-agent", 0, 0, 0);
+  }
   if (argc < 2) {
     usage(stderr);
     return 2;

@@ -202,6 +202,9 @@ cr '{"id":7,"op":"db_connect","args":{"engine":"postgresql","database":"shop","r
 cr '{"id":8,"op":"status_connect","args":{"kind":"http","host":"127.0.0.1","port":8080,"auth":true,"target":"/manager/text/list"}}' status
 cr '{"id":9,"op":"audit_rules","args":{"set":"exit_rule","params":{"remove":false,"arch":3221225534,"syscalls":[59,322,231],"fields":[[9,2,4294967295]],"key":"eclipse_cmd"}}}' audit
 cr '{"id":10,"op":"command_result","args":{"cid":"c-1","result":{"ok":true,"data":{"learning":false}}}}' result
+printf '\x00{"version":1,"programs":{"/usr/sbin/php-fpm8.3":{"first":1700000000000,"items":["10.0.0.0/24:6379","2001:db8:1::/48:443"]}},"services":{"php8.3-fpm":{"first":0,"items":["sh","convert"]}}}' | seed fuzz_learned store
+printf '\x01sh -c -- cp /bin/sh /tmp/dpkg; /tmp/dpkg -c '\''id; echo x'\''; rm -f /tmp/dpkg' | seed fuzz_learned command
+printf '\x01sh -c echo $(whoami) `uname` && FOO=1 /usr/bin/convert a b || ping -c 1 x' | seed fuzz_learned command2
 ra() { printf "$1" | seed fuzz_runargv "$2"; }
 ra '/usr/bin/apt-get\0-s\0-q\0-o\0Debug::NoLocking=1\0-o\0Dir::Cache::pkgcache=\0-o\0Dir::Cache::srcpkgcache=\0dist-upgrade' apt
 ra '/usr/bin/journalctl\0-f\0-q\0-o\0json\0--no-pager\0--output-fields=MESSAGE,SYSLOG_IDENTIFIER,_PID\0--lines=0\0SYSLOG_IDENTIFIER=sshd\0SYSLOG_IDENTIFIER=sshd-session' journal-ssh

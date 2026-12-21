@@ -44,6 +44,7 @@ struct Hit {
   std::vector<Origin> origins;
   std::vector<std::uint64_t> regs;
   std::string comm, pcomm, path;
+  std::string cmdline; /* S8 exec hits: the new program's command line (cmdline_text) */
 };
 
 struct Tamper {
@@ -84,6 +85,21 @@ struct Verdict {
   std::uint32_t high = 0;
 };
 Verdict judge(std::uint32_t signals, std::uint32_t prior, std::uint32_t flags, bool is_outbound);
+
+/* Tier C /proc scan interval at a load level (PLAN 16.2.4 AC27c.3): the
+   configured interval below level 2, three times it (at least 15 s) at
+   level 2, six times it (at least 30 s) at level 3. The scan never stops:
+   on tier C it is the only sensor for S1, S4 and S9 (F8). */
+int scan_interval_sec(int configured_sec, int load_level);
+
+/* /proc/PID/cmdline as one line: NULs become spaces, other control bytes
+   '?', at most max bytes ("..." when cut). */
+std::string cmdline_text(std::string_view raw, std::size_t max);
+/* The rate-limit shape of a command line (PLAN 16.2.4 AC27c.2): runs of
+   digits become '#' and the result is cut at 160 bytes, so one program
+   called again with other file names or ids shares a bucket while a
+   different command does not. */
+std::string command_shape(std::string_view cmdline);
 
 /* Named like a kernel thread (S4): kworker/, migration/, ksoftirqd/,
    kthreadd, rcu_, watchdog/, kswapd, jbd2/ or a leading '['. */

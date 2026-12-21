@@ -74,6 +74,9 @@ std::string strip_query(std::string_view target, std::size_t max = 300);
    parameter; ssrf is a URL in the query string that points at an internal or
    cloud metadata address, or a gopher:// or dict:// URL. */
 std::string attack_kind(std::string_view target, std::string_view user_agent);
+/* A shell command chained after ; | || && a newline or a backtick in the
+   query of a decoded, lower-cased target (part of cmd_injection). */
+bool shell_chain(std::string_view decoded_lower);
 
 /* Whether a lower-case path without its query is a login, token or admin
    endpoint; 401 and 403 answers there feed web.auth.burst. */

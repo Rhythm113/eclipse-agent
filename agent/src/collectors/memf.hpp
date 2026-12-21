@@ -54,6 +54,7 @@
 #include "memf/control.hpp"
 #include "memf/engine.hpp"
 #include "memf/enforce.hpp"
+#include "memf/learned.hpp"
 #include "memf/probe.hpp"
 #include "memf/scanner.hpp"
 
@@ -78,6 +79,7 @@ constexpr std::int64_t kJitRefreshMs = 60000;   /* D171 re-stat */
 constexpr std::int64_t kBlindMs = 60000;        /* memf.blind at most once a minute */
 constexpr int kRateTokens = 3;                  /* D175: full collections per program and signals */
 constexpr std::int64_t kRateWindowMs = 300000;
+constexpr std::int64_t kLearnedSaveMs = 300000; /* 27c.2: learned.json at most every 5 minutes */
 constexpr std::int64_t kRateReportMs = 60000;
 constexpr std::size_t kMaxBuckets = 4096;
 constexpr std::size_t kMaxEgressServices = 64;
@@ -172,6 +174,10 @@ class MemfCollector : public Collector {
   void net_hit(const memf::Hit& h, char tier, std::int64_t wall_ms, Sink& sink);
   void count_net(const memf::Hit& h);
   std::string service_of(const memf::Hit& h) const;
+  /* 27c.2 (D394, D396 to D398): learned behaviour. */
+  void load_learned();
+  void save_learned(std::int64_t wall_ms, bool force);
+  std::string web_service_of(std::uint32_t pid) const;
   bool rate_ok(const memf::Hit& h, std::int64_t wall_ms);
 
   std::uint32_t prior_bits(std::uint32_t pid, std::int64_t mono) const;
@@ -254,6 +260,10 @@ class MemfCollector : public Collector {
   std::int64_t egress_at_ = 0;
   std::string egress_key_;
   std::string egress_error_;
+  std::string egress_note_logged_; /* the config notes last logged (F2) */
+  memf::Learned learned_;
+  std::int64_t learned_saved_at_ = 0;
+  std::uint64_t learned_taken_back_ = 0; /* kernel combinations taken back for a learned destination */
   std::map<std::uint32_t, std::string> egress_names_; /* service id to name */
   std::map<std::uint64_t, std::string> egress_cgroups_; /* cgroup id to name */
   std::int64_t resolve_at_ = -memf_limits::kResolveMs;
@@ -279,6 +289,7 @@ class MemfCollector : public Collector {
   std::map<std::uint64_t, AuditGroup> groups_;
   memf::Scanner scanner_;
   std::int64_t scan_at_ = 0;
+  int scan_every_sec_ = 0; /* the interval in force (memf::scan_interval_sec) */
 
   Counts counts_;
   std::string last_published_;

@@ -227,10 +227,14 @@ MemfCollector::MemfCollector(const MemforensicsOptions& opt, std::string state_d
   base_egress_ = opt_.egress_allow;
   hz_ = memf::clock_ticks();
   kill_threaded_names_.insert(opt_.kill_threaded.begin(), opt_.kill_threaded.end());
+  learned_.set_learn_ms(static_cast<std::int64_t>(std::max(0, opt_.learn_days)) * 86400 * 1000);
 }
 
 MemfCollector::~MemfCollector() {
   close_audit();
+  if (armed_)
+    save_learned(std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::system_clock::now().time_since_epoch()).count(), true);
   /* A clean stop: the kernel side resumes what it froze and unpins. */
   if (probe_) probe_->shutdown();
   probe_.reset();
@@ -347,6 +351,7 @@ void MemfCollector::start(std::int64_t wall_ms, Sink& sink) {
   }
 
   recover(wall_ms, sink);
+  load_learned();
   enforcer_.configure(opt_);
   if (memf::kAutoEnforce && mode_ == MF_MODE_ENFORCE) {
     enforcer_.load(wall_ms);
@@ -641,11 +646,16 @@ void MemfCollector::set_rules(bool want) {
           {{AUDIT_ARG1, AUDIT_LESS_THAN_OR_EQUAL, 2}, {AUDIT_SUCCESS, AUDIT_EQUAL, 1}});
   }
   if (want) {
+    /* The minute's re-add (tick) succeeds whether the rules were there or
+       not (an existing rule is EEXIST, taken as success), so only a change
+       is logged (PLAN 16.2.3 F9: 123 lines in one tier C run). */
+    const bool had = rules_;
+    const std::string had_error = rules_error_;
     rules_ = added > 0;
     rules_error_ = first_error ? std::strerror(first_error) : std::string();
-    if (rules_)
+    if (rules_ && !had)
       log::info("memforensics: audit rules added (", added, ")");
-    else
+    else if (!rules_ && (had || rules_error_ != had_error))
       log::warn("memforensics: cannot add audit rules: ", rules_error_);
   } else {
     rules_ = false;
@@ -853,6 +863,36 @@ void MemfCollector::count_net(const memf::Hit& h) {
   }
 }
 
+/* ---- learned behaviour (PLAN 16.2.4, 27c.2) ---- */
+
+void MemfCollector::load_learned() {
+  const std::string path = fs::join(state_dir_, "learned.json");
+  auto t = fs::read_file(path, 8u << 20);
+  if (!t) return;
+  std::string err;
+  if (!learned_.parse(*t, err)) log::warn("memforensics: learned behaviour not read (", err, "); starting a new list");
+}
+
+void MemfCollector::save_learned(std::int64_t wall_ms, bool force) {
+  if (!learned_.dirty() || (!force && wall_ms - learned_saved_at_ < L::kLearnedSaveMs)) return;
+  learned_saved_at_ = wall_ms;
+  try {
+    fs::write_file_atomic(fs::join(state_dir_, "learned.json"), learned_.serialize(), 0600);
+    learned_.clean();
+  } catch (const std::exception& e) {
+    log::warn("memforensics: cannot write the learned behaviour: ", e.what());
+  }
+}
+
+std::string MemfCollector::web_service_of(std::uint32_t pid) const {
+  /* The systemd unit of the process's cgroup (world readable). */
+  auto t = fs::read_file(proc_file(proc_root_, pid, "cgroup"), 4096);
+  if (!t) return {};
+  const std::string cg = fs::trim(unified_cgroup(*t));
+  if (cg.empty() || cg == "/") return {};
+  return service_name(cg);
+}
+
 std::string MemfCollector::service_of(const memf::Hit& h) const {
   if (h.hook == MF_HOOK_EGRESS) {
     auto it = egress_names_.find(static_cast<std::uint32_t>(h.a2));
@@ -863,8 +903,21 @@ std::string MemfCollector::service_of(const memf::Hit& h) const {
 }
 
 bool MemfCollector::rate_ok(const memf::Hit& h, std::int64_t wall_ms) {
-  /* D175: a token bucket per program and signal set. */
-  const std::string key = h.comm + "/" + std::to_string(h.signals);
+  /* D175: a token bucket per program and signal set. An exec hit is keyed
+     by the program it runs, not by the caller, and an S8 exec also by the
+     shape of its command line (PLAN 16.2.3 F3, 16.2.4 AC27c.2): keyed by
+     the caller, every command a web shell ran shared one bucket, so three
+     harmless commands hid S8 for five minutes; and every web shell command
+     starts the same /bin/sh, so the program alone is not enough. A command
+     not seen in the window always gets its first events through; one
+     command run again with other numbers (file names, ids) shares a
+     bucket. */
+  std::string who = h.comm;
+  if (h.hook == MF_HOOK_EXEC && !h.path.empty()) {
+    who = "exec:" + h.path;
+    if (!h.cmdline.empty()) who += "|" + memf::command_shape(h.cmdline);
+  }
+  const std::string key = who + "/" + std::to_string(h.signals);
   auto it = buckets_.find(key);
   if (it == buckets_.end()) {
     if (buckets_.size() >= L::kMaxBuckets) {
@@ -962,11 +1015,89 @@ void MemfCollector::handle_hit(memf::Hit h, char tier, std::int64_t wall_ms, Sin
     h.signals |= MF_S8;
     if (probe_ && tier != 'C') probe_->mark(h.pid, MF_S8);
   }
+  if (h.hook == MF_HOOK_EXEC && (h.signals & MF_S8)) {
+    /* What the web worker's shell runs (sh -c "ping -c 1 x;id"): for the
+       analyst, and for the rate-limit key (PLAN 16.2.4 AC27c.2). World
+       readable, so no broker call; "" when the process is already gone. */
+    if (auto t = fs::read_file(proc_file(proc_root_, h.pid, "cmdline"), 4096))
+      h.cmdline = memf::cmdline_text(*t, 512);
+  }
   if (tier == 'C' && h.signals) add_prior(h.pid, h.signals, mono);
 
   const bool is_out = memf::outbound(h) || h.hook == MF_HOOK_EGRESS;
-  const memf::Verdict v = memf::judge(h.signals, h.prior, h.flags, is_out);
-  const bool kernel_acts = (h.flags & MF_F_ACT) != 0;
+
+  /* PLAN 16.2.4 27c.2 (D394, D396 to D398): learned behaviour. A weak
+     signal and then an outbound connection combine only when the
+     destination is new for the program; the cloud metadata address and a
+     program in a writable directory are always new (D377, D381). An S8
+     exec combines when its service never ran one of the programs. A web
+     service's egress (S11) teaches its destinations even with no weak
+     signal before it. */
+  nlohmann::json learned_f;
+  bool out_new = is_out;
+  bool child_new = false;
+  if (is_out && ((h.prior & kWeak) || h.hook == MF_HOOK_EGRESS)) {
+    std::uint8_t a[16] = {};
+    if (h.family == AF_INET) {
+      a[10] = a[11] = 0xff;
+      std::memcpy(a + 12, h.raddr, 4);
+    } else {
+      std::memcpy(a, h.raddr, 16);
+    }
+    const std::string dest = memf::dest_key(a, h.rport);
+    const std::string prog = strip_deleted(read_link(proc_file(proc_root_, h.pid, "exe")));
+    memf::Seen seen = memf::Seen::New;
+    std::string why;
+    if (memf::metadata_addr(a))
+      why = "metadata";
+    else if (prog.empty())
+      why = "program unknown";
+    else if (memf::temp_path(prog))
+      why = "writable directory";
+    else
+      seen = learned_.destination(prog, dest, wall_ms);
+    out_new = memf::is_new(seen);
+    learned_f = {{"destination", dest}, {"state", memf::seen_name(seen)}, {"new_destination", out_new}};
+    if (!why.empty()) learned_f["reason"] = why;
+  }
+  if (h.hook == MF_HOOK_EXEC && (h.signals & MF_S8)) {
+    std::vector<std::string> progs{base_of(h.path)};
+    for (auto& p : memf::command_programs(h.cmdline))
+      if (std::find(progs.begin(), progs.end(), p) == progs.end()) progs.push_back(std::move(p));
+    std::string svc = web_service_of(h.pid);
+    if (svc.empty()) svc = "uid:" + std::to_string(h.uid);
+    std::vector<std::string> unknown;
+    const memf::Seen seen = learned_.children(svc, progs, wall_ms, unknown);
+    child_new = memf::is_new(seen);
+    learned_f["web_service"] = svc;
+    learned_f["children"] = progs;
+    learned_f["children_state"] = memf::seen_name(seen);
+    if (!unknown.empty()) learned_f["new_programs"] = unknown;
+  }
+
+  memf::Verdict v = memf::judge(h.signals, h.prior, h.flags, out_new);
+  if (child_new && !v.high) {
+    v.combo = true;
+    v.act = true;
+  }
+  bool kernel_acts = (h.flags & MF_F_ACT) != 0;
+  if (kernel_acts && (h.flags & MF_F_COMBO) && !v.act && is_out && !out_new &&
+      (h.hook == MF_HOOK_CONNECT || h.hook == MF_HOOK_EGRESS)) {
+    /* The kernel combines weak-then-connect without the learned lists; the
+       destination is learned, so the agent takes it back. A process the
+       kernel froze for it is resumed at once (shadow; before enforce
+       returns the lists have to reach the kernel, 23d). */
+    kernel_acts = false;
+    ++learned_taken_back_;
+    learned_f["kernel_combo_taken_back"] = true;
+    if (h.flags & MF_F_FROZEN) {
+      const std::uint64_t st =
+          h.start_time ? memf::ns_to_ticks(h.start_time, hz_) : memf::proc_start(proc_root_, static_cast<int>(h.pid));
+      if (st) memf::signal_checked(proc_root_, static_cast<int>(h.pid), st, SIGCONT);
+      if (probe_) probe_->unfreeze(h.pid);
+    }
+    h.flags &= ~static_cast<std::uint32_t>(MF_F_ACT | MF_F_COMBO | MF_F_FROZEN | MF_F_DENIED);
+  }
   /* D229 / PLAN 14.19 stage 2: an allowed JIT runtime is alert-only; it is
      never frozen, killed or blocked, whatever the signals say. */
   const bool jit = (h.flags & MF_F_JIT) != 0;
@@ -1139,6 +1270,8 @@ void MemfCollector::handle_hit(memf::Hit h, char tier, std::int64_t wall_ms, Sin
   /* The event. */
   nlohmann::json f = memf::hit_fields(h, mode_name(eff), tier);
   if (h.hook == 0) f["hook"] = "scan";
+  if (!h.cmdline.empty()) f["cmdline"] = h.cmdline;
+  if (!learned_f.empty()) f["learned"] = learned_f;
   if (net) {
     const std::string svc = service_of(h);
     if (!svc.empty()) f["service_name"] = svc;
@@ -1397,7 +1530,17 @@ void MemfCollector::refresh_egress(std::int64_t wall_ms) {
       continue;
     }
     memf::Cidr c;
-    if (!memf::parse_cidr(l.dest, c)) hosts.insert(l.dest);
+    if (!memf::parse_cidr(l.dest, c)) {
+      hosts.insert(l.dest);
+    } else if (memf::cidr_covers_metadata(c)) {
+      /* D381: never accepted into an allowlist. A network that holds it is
+         kept; the kernel reports the metadata address whatever it says. */
+      if (c.prefix == 128) {
+        notes.push_back("egress_allow line refused, the cloud metadata address is never allowed: " + text);
+        continue;
+      }
+      notes.push_back("egress_allow line holds the cloud metadata address, which stays reported: " + text);
+    }
     lines.push_back(std::move(l));
   }
   if (!hosts.empty() && !resolving_.valid() && wall_ms - resolve_at_ >= L::kResolveMs) {
@@ -1450,6 +1593,7 @@ void MemfCollector::refresh_egress(std::int64_t wall_ms) {
           continue;
         }
         for (const auto& a : it->second) {
+          if (memf::metadata_addr(reinterpret_cast<const std::uint8_t*>(a.data()))) continue; /* D381 */
           memf::Cidr x;
           std::memcpy(x.addr, a.data(), 16);
           x.prefix = 128;
@@ -1515,9 +1659,25 @@ void MemfCollector::refresh_egress(std::int64_t wall_ms) {
     k << '/' << n.prefix << ':' << static_cast<unsigned>(n.flags) << ';';
   }
   const std::string key = cfg.services.empty() ? std::string() : k.str();
+  /* PLAN 16.2.3 F2: a line naming no attached service matched nothing and
+     was dropped without a word ("php-fpm" for the unit php8.3-fpm). */
+  std::set<std::string> attached, unknown;
+  for (const auto& [name, cg] : found) attached.insert(name);
+  for (const auto& l : lines)
+    if (!attached.count(l.svc)) unknown.insert(l.svc);
+  if (!unknown.empty()) {
+    const std::vector<std::string> u(unknown.begin(), unknown.end()), a(attached.begin(), attached.end());
+    notes.push_back("egress_allow names no attached service: " + join(u, ", ") +
+                    " (attached: " + (a.empty() ? std::string("none") : join(a, ", ")) +
+                    "; a service is named by its systemd unit, e.g. php8.3-fpm)");
+  }
   egress_names_ = std::move(names);
   egress_cgroups_ = std::move(cgroups);
   const std::string note = join(notes, "; ");
+  if (note != egress_note_logged_) {
+    if (!note.empty()) log::warn("memforensics: egress: ", note);
+    egress_note_logged_ = note;
+  }
   if (key == egress_key_) {
     if (egress_error_.rfind("load: ", 0) != 0) egress_error_ = note;
     return;
@@ -1560,6 +1720,7 @@ void MemfCollector::tick(std::int64_t wall_ms, Sink& sink) {
       log::warn("memforensics: cannot write the heartbeat file");
   }
   if (wall_ms - protect_at_ >= L::kProtectRefreshMs) refresh_protected(wall_ms);
+  save_learned(wall_ms, false);
   housekeeping(wall_ms, sink);
   if (!probe_) {
     if (!no_audit_) {
@@ -1573,10 +1734,11 @@ void MemfCollector::tick(std::int64_t wall_ms, Sink& sink) {
       }
     }
     flush_audit(mono_now_ms());
-    /* PLAN 14.13: the /proc scanner pauses from load level 2. */
-    if (wall_ms - scan_at_ >= static_cast<std::int64_t>(std::max(1, opt_.scan_interval_sec)) * 1000 &&
-        load::level() < 2)
-      scan(wall_ms, sink);
+    /* PLAN 14.13 shed load by pausing the /proc scanner from level 2, which
+       switched tier C's only sensor for S1, S4 and S9 off on a busy host
+       (PLAN 16.2.3 F8). It now slows down instead (AC27c.3). */
+    scan_every_sec_ = memf::scan_interval_sec(opt_.scan_interval_sec, load::level());
+    if (wall_ms - scan_at_ >= static_cast<std::int64_t>(scan_every_sec_) * 1000) scan(wall_ms, sink);
   }
   publish(sink, false);
 }
@@ -1639,8 +1801,17 @@ void MemfCollector::publish(Sink& sink, bool notify) {
       s["audit_rules"] = rules_;
       if (!rules_error_.empty()) s["audit_rules_error"] = rules_error_;
       s["scan_interval_sec"] = opt_.scan_interval_sec;
+      s["scan_every_sec"] = scan_every_sec_ ? scan_every_sec_ : opt_.scan_interval_sec;
     }
     s["web_users"] = web_users_found_;
+    {
+      /* 27c.2, D396: the learned lists, bounded, for review on the dashboard. */
+      const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::system_clock::now().time_since_epoch()).count();
+      auto l = learned_.summary(now, 64, 32);
+      l["kernel_combos_taken_back"] = learned_taken_back_;
+      s["learned"] = std::move(l);
+    }
     s["protected"] = protected_.size();
     s["unclean_stop"] = unclean_stop_;
     if (unpriv_bpf_ >= 0) s["kernel"] = {{"unprivileged_bpf_disabled", unpriv_bpf_}};
@@ -1675,6 +1846,7 @@ void MemfCollector::publish(Sink& sink, bool notify) {
   /* Re-send the inventory when the state (not the counters) changes. */
   nlohmann::json state = s;
   state.erase("counts");
+  state.erase("learned"); /* grows while learning; goes out with the regular inventory */
   const std::string key = state.dump();
   const bool changed = key != last_published_;
   last_published_ = key;
