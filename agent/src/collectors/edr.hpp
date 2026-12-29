@@ -16,6 +16,9 @@
  *                 edr.deviation.KIND with the process tree, deduplicated
  *                 per item for 10 minutes and capped per minute.
  *
+ * Phase 27a: the kernel names the package manager a process runs below;
+ * deviations and commands carry it as "maint" (core/maint.hpp).
+ *
  * With neither, the probes are told to stay quiet (kinds = 0). The
  * inventory section "edr" says whether EDR runs here and why not.
  * The agent only observes and reports; it never kills or blocks.
@@ -43,6 +46,7 @@
 #include "collectors/cmdmon.hpp"
 #include "collectors/collector.hpp"
 #include "core/config.hpp"
+#include "core/maint.hpp"
 #include "edr/dns.hpp"
 #include "edr/edr.hpp"
 #include "edr/probe.hpp"
@@ -103,6 +107,8 @@ class EdrCollector : public Collector {
 
   void apply_control();
   void update_kinds(bool force);
+  /* Phase 27a: the package managers, to the kernel. */
+  void update_maint();
   void update_dns_state();
   void publish(Sink& sink);
   void publish_dns(Sink& sink);
@@ -118,9 +124,10 @@ class EdrCollector : public Collector {
   std::string sha256_file(const std::string& path, std::uint32_t pid = 0);
   nlohmann::json tree(std::uint32_t pid, std::int64_t wall_ms);
   void observe(const edr::Item& item, const nlohmann::json& extra, std::uint32_t pid, std::uint32_t uid,
-               const std::string& sample, std::int64_t wall_ms, Sink& sink, std::uint64_t count = 1);
+               const std::string& sample, std::int64_t wall_ms, Sink& sink, const maint::Lineage& m,
+               std::uint64_t count = 1);
   void deviation(const edr::Item& item, const nlohmann::json& extra, std::uint32_t pid, std::uint32_t uid,
-                 std::int64_t wall_ms, Sink& sink);
+                 std::int64_t wall_ms, Sink& sink, const maint::Lineage& m);
 
   EdrOptions opt_;
   std::shared_ptr<edr::Control> control_;
@@ -160,6 +167,8 @@ class EdrCollector : public Collector {
 
   std::shared_ptr<edr::DnsControl> dns_;
   bool dns_on_ = false;      /* the probes report DNS queries */
+  std::uint64_t maint_gen_ = 0; /* of the tools this probe has, 0: none yet */
+  bool maint_ok_ = false;
   bool kinds_dirty_ = true;  /* a new probe: write its config */
   edr::DnsLog dns_log_;
   std::uint64_t dns_unparsed_ = 0;

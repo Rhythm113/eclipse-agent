@@ -76,6 +76,7 @@
 #include "core/log.hpp"
 #include "edr/bpf_env.hpp"
 #include "edr/btf_fix.hpp"
+#include "edr/maint_maps.hpp"
 #include "memf/collect.hpp"
 #include "memf/plan.hpp"
 #include "memf/probe.hpp"
@@ -545,6 +546,10 @@ class BpfProbe final : public Probe {
       want.emplace_back(k, 1);
     }
     return sync_map(fd, want);
+  }
+
+  bool set_maint(const std::vector<maint::Tool>& tools, const std::vector<maint::Seed>& seeds) override {
+    return edr::write_maint(map_fd("mt_tools"), map_fd("mt_roots"), tools, seeds);
   }
 
   void set_freeze_max_ms(int ms) override { freeze_max_ms_.store(ms > 0 ? ms : 250); }

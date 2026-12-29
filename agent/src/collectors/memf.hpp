@@ -169,6 +169,11 @@ class MemfCollector : public Collector {
   bool apply_control(std::int64_t wall_ms);
   void housekeeping(std::int64_t wall_ms, Sink& sink);
   void refresh_jit(std::int64_t wall_ms);
+  /* Phase 27a: the package managers, to the kernel (tiers A and B); and the
+     "maint" field of an event, from the kernel's answer or, in tier C, from
+     /proc. null outside maintenance. */
+  void refresh_maint();
+  nlohmann::json maint_of(std::uint32_t id, std::uint32_t root, std::uint32_t pid, std::uint32_t ppid, char tier) const;
   void refresh_socket_exempt(std::int64_t wall_ms);
   void refresh_egress(std::int64_t wall_ms);
   void net_hit(const memf::Hit& h, char tier, std::int64_t wall_ms, Sink& sink);
@@ -239,6 +244,8 @@ class MemfCollector : public Collector {
   std::vector<std::pair<std::uint64_t, std::uint32_t>> kill_threaded_ino_;
   std::vector<std::pair<std::uint64_t, std::uint32_t>> jit_ino_;
   std::int64_t jit_at_ = 0;
+  std::uint64_t maint_gen_ = 0; /* of the tools this probe has, 0: none yet */
+  bool maint_ok_ = false;
   std::vector<memf::SocketExempt> socket_exempt_; /* what the kernel holds (PLAN 23d) */
   std::int64_t sx_at_ = 0;
 

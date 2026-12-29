@@ -13,6 +13,7 @@
  *   hello          {self_tgid, tracepoints: {"cat/name": id}, log_level}
  *   edr_open       -> {ok, reason, probes, dns_probes, ring_size} + [ring]
  *   edr_kinds      {kinds} -> {ok, dns_probes}
+ *   edr_maint, mf_maint {tools: [[ino, dev, tool]], seeds: [[pid, start, tool]]}
  *   edr_status     -> {drops, probes, dns_probes}
  *   mf_open        -> {ok, reason, info, ring_size} + [ring, frozen, lease]
  *   mf_config      {mode, combo, web_uids}
@@ -54,6 +55,7 @@ enum class BpfOp {
   Hello,
   EdrOpen,
   EdrKinds,
+  EdrMaint,
   EdrStatus,
   MfOpen,
   MfConfig,
@@ -61,6 +63,7 @@ enum class BpfOp {
   MfJit,
   MfKillThreaded,
   MfSocketExempt,
+  MfMaint,
   MfMark,
   MfEgress,
   MfStatus,

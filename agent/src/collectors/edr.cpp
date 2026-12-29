@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <set>
 
@@ -153,6 +154,7 @@ void EdrCollector::set_probe(std::unique_ptr<edr::Probe> p) {
   probe_ = std::move(p);
   opened_ = true;
   kinds_dirty_ = true;
+  maint_gen_ = 0;
   cmd_told_ = false;
 }
 
@@ -178,6 +180,7 @@ void EdrCollector::tick(std::int64_t wall_ms, Sink& sink) {
   if (!opened_) {
     opened_ = true;
     kinds_dirty_ = true;
+    maint_gen_ = 0;
     cmd_told_ = false;
     probe_ = edr::Probe::open(reason_);
     if (probe_) {
@@ -212,6 +215,7 @@ void EdrCollector::tick(std::int64_t wall_ms, Sink& sink) {
       if (!was && settings_.learning) last_flush_ = wall_ms;
     }
   }
+  update_maint();
   update_kinds(false);
   update_dns_state();
   /* Ring buffer drops since start feed the load guard (D155). */
@@ -285,6 +289,21 @@ void EdrCollector::update_kinds(bool force) {
     if (!on) dns_log_.clear();
     dns_on_ = on;
   }
+}
+
+void EdrCollector::update_maint() {
+  auto& reg = maint::registry();
+  reg.refresh(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+                  .count());
+  const auto gen = reg.generation();
+  if (!probe_ || gen == maint_gen_) return;
+  /* A new probe did not see what is already running start. */
+  const auto seeds = maint_gen_ == 0 ? reg.running() : std::vector<maint::Seed>{};
+  maint_gen_ = gen;
+  /* Not tried again: a bpf process that was away gets them when it is back
+     (privsep/bpfclient.cpp), and a kernel that refuses will refuse again. */
+  maint_ok_ = probe_->set_maint(reg.tools(), seeds);
+  if (!maint_ok_) log::warn("edr: the kernel did not take the package managers; events have no maintenance tag");
 }
 
 void EdrCollector::update_dns_state() {
@@ -363,7 +382,8 @@ void EdrCollector::publish(Sink& sink) {
             {"drops", probe_ ? probe_->drops() : 0},
             {"suppressed", suppressed_total_},
             {"learn_items", learner_.size()},
-            {"learn_overflow", learner_.overflow()}};
+            {"learn_overflow", learner_.overflow()},
+            {"maintenance", {{"kernel", probe_ && maint_ok_}, {"tools", maint::registry().tools().size()}}}};
   if (!probe_) s["reason"] = reason_;
   const std::string key = std::to_string(probe_ != nullptr) + "/" + std::to_string(settings_.learning) + "/" +
                           std::to_string(version);
@@ -584,6 +604,9 @@ json EdrCollector::tree(std::uint32_t pid, std::int64_t wall_ms) {
 
 void EdrCollector::handle(const edr::Record& r, std::int64_t wall_ms, Sink& sink) {
   const std::string who = user(r.uid);
+  const maint::Lineage m{r.maint_tool, r.maint_pid};
+  /* A package manager that starts: what started it can be read now. */
+  if (r.kind == edr::Kind::Exec && m.id != 0 && m.pid == r.pid) (void)maint::registry().describe(m, "kernel");
   switch (r.kind) {
     case edr::Kind::Exec: {
       g_limited = false;
@@ -616,6 +639,7 @@ void EdrCollector::handle(const edr::Record& r, std::int64_t wall_ms, Sink& sink
         c.argv = r.argv;
         c.parent = parent;
         c.source = "ebpf";
+        if (m.id != 0) c.maint = maint::registry().describe(m, "kernel");
         cmd_->exec(c, sink);
       }
       if (!(kinds_ & EDR_KIND_EXEC)) return;
@@ -624,7 +648,7 @@ void EdrCollector::handle(const edr::Record& r, std::int64_t wall_ms, Sink& sink
       /* D311: the broker's rate limit kept /proc from confirming the
          kernel's view; the path is the one the kernel event carried. */
       if (g_limited) extra["proc_info"] = "limited";
-      observe(it, extra, r.pid, r.uid, args, wall_ms, sink);
+      observe(it, extra, r.pid, r.uid, args, wall_ms, sink, m);
       return;
     }
     case edr::Kind::Connect:
@@ -642,7 +666,7 @@ void EdrCollector::handle(const edr::Record& r, std::int64_t wall_ms, Sink& sink
       }
       json extra = {{"laddr", r.laddr}, {"lport", r.lport}, {"raddr", r.raddr}, {"rport", r.rport}};
       if (r.kind != edr::Kind::Listen) extra["count"] = r.count;
-      observe(it, extra, r.pid, r.uid, {}, wall_ms, sink, r.count);
+      observe(it, extra, r.pid, r.uid, {}, wall_ms, sink, m, r.count);
       return;
     }
     case edr::Kind::File: {
@@ -657,7 +681,7 @@ void EdrCollector::handle(const edr::Record& r, std::int64_t wall_ms, Sink& sink
       } else {
         it = {"file", {{"path", path}, {"target", wc.target}}};
       }
-      observe(it, {{"file", printable(r.path, edr::kMaxPattern)}}, r.pid, r.uid, {}, wall_ms, sink);
+      observe(it, {{"file", printable(r.path, edr::kMaxPattern)}}, r.pid, r.uid, {}, wall_ms, sink, m);
       return;
     }
     case edr::Kind::Dns:
@@ -703,7 +727,8 @@ void EdrCollector::dns_query(const edr::Record& r, const std::string& who, std::
 }
 
 void EdrCollector::observe(const edr::Item& item, const json& extra, std::uint32_t pid, std::uint32_t uid,
-                           const std::string& sample, std::int64_t wall_ms, Sink& sink, std::uint64_t count) {
+                           const std::string& sample, std::int64_t wall_ms, Sink& sink, const maint::Lineage& m,
+                           std::uint64_t count) {
   if (settings_.learning) {
     /* At load level 2 and above learning pauses (D157): the sightings are
        counted as shed; deviations below still fire. */
@@ -712,12 +737,16 @@ void EdrCollector::observe(const edr::Item& item, const json& extra, std::uint32
     else
       learner_.add(item, wall_ms, item.kind == "exec" ? sample : std::string(), count);
   }
-  if (settings_.profile && settings_.profile->deviates(item)) deviation(item, extra, pid, uid, wall_ms, sink);
+  if (settings_.profile && settings_.profile->deviates(item)) deviation(item, extra, pid, uid, wall_ms, sink, m);
 }
 
 void EdrCollector::deviation(const edr::Item& item, const json& extra, std::uint32_t pid, std::uint32_t uid,
-                             std::int64_t wall_ms, Sink& sink) {
-  const std::string id = item.kind + "\n" + item.key.dump();
+                             std::int64_t wall_ms, Sink& sink, const maint::Lineage& m) {
+  /* The same item is news again outside maintenance, and below a package
+     manager that something else started (Phase 27a). */
+  json md = m.id != 0 ? maint::registry().describe(m, "kernel") : json();
+  std::string id = item.kind + "\n" + item.key.dump();
+  if (m.id != 0) id += "\nmaint " + (md.is_object() && md.contains("started_by") ? md["started_by"].dump() : std::string());
   if (auto it = alerted_.find(id); it != alerted_.end() && wall_ms - it->second < L::kDedupeMs) return;
   const std::int64_t minute = wall_ms / 60000;
   if (minute != minute_) {
@@ -749,6 +778,9 @@ void EdrCollector::deviation(const edr::Item& item, const json& extra, std::uint
   json t = tree(pid, wall_ms);
   if (t.size() > 1) e.fields["ppid"] = t[1]["pid"];
   e.fields["tree"] = std::move(t);
+  if (m.id != 0) {
+    if (md.is_object()) e.fields["maint"] = std::move(md);
+  }
   e.fields["profile_version"] = settings_.profile ? settings_.profile->version : 0;
   e.raw = message(item);
   if (item.kind == "persist" && key_text(item.key, "what") == "account" && accounts_dirty_) {

@@ -14,6 +14,7 @@
 #include <memory>
 
 #include "core/log.hpp"
+#include "core/maint.hpp"
 #include "core/profile.hpp"
 #include "edr/bpf_env.hpp"
 #include "edr/probe.hpp"
@@ -101,6 +102,14 @@ class RemoteEdrProbe final : public edr::Probe {
     return send_kinds_locked();
   }
 
+  bool set_maint(const std::vector<maint::Tool>& tools, const std::vector<maint::Seed>& seeds) override {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    maint_ = tools;
+    have_maint_ = true;
+    refresh_locked();
+    return send_maint_locked(seeds);
+  }
+
   std::uint64_t drops() const override {
     std::lock_guard<std::recursive_mutex> lk(mu_);
     refresh_locked();
@@ -153,6 +162,8 @@ class RemoteEdrProbe final : public edr::Probe {
     probes_ = states_from_json(r.value("probes", json::array()));
     dns_probes_ = states_from_json(r.value("dns_probes", json::array()));
     if (have_kinds_) (void)send_kinds_locked();
+    /* The new probe did not see what is running now start. */
+    if (have_maint_) (void)send_maint_locked(maint::registry().running());
     return true;
   }
 
@@ -183,6 +194,12 @@ class RemoteEdrProbe final : public edr::Probe {
     return ok_of(r);
   }
 
+  bool send_maint_locked(const std::vector<maint::Seed>& seeds) const {
+    json r;
+    std::string err;
+    return client_->call("edr_maint", maint_to_json(maint_, seeds), r, nullptr, err) && ok_of(r);
+  }
+
   BpfClient* client_;
   mutable std::int64_t status_at_ = 0;
   mutable std::recursive_mutex mu_;
@@ -194,6 +211,8 @@ class RemoteEdrProbe final : public edr::Probe {
   mutable std::vector<edr::ProbeState> dns_probes_;
   std::uint32_t kinds_ = 0;
   bool have_kinds_ = false;
+  std::vector<maint::Tool> maint_;
+  bool have_maint_ = false;
 };
 
 /* ---- the remote memory forensics probe ---- */
@@ -258,6 +277,14 @@ class RemoteMemfProbe final : public memf::Probe {
     have_exempt_ = true;
     refresh_locked();
     return simple_locked("mf_socket_exempt", json{{"entries", exempt_to_json(entries)}});
+  }
+
+  bool set_maint(const std::vector<maint::Tool>& tools, const std::vector<maint::Seed>& seeds) override {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    maint_ = tools;
+    have_maint_ = true;
+    refresh_locked();
+    return simple_locked("mf_maint", maint_to_json(tools, seeds));
   }
 
   bool mark(std::uint32_t pid, std::uint32_t bits) override {
@@ -402,6 +429,7 @@ class RemoteMemfProbe final : public memf::Probe {
     if (have_jit_) (void)simple_locked("mf_jit", json{{"inodes", inodes_to_json(jit_)}});
     if (have_kill_threaded_) (void)simple_locked("mf_kill_threaded", json{{"inodes", inodes_to_json(kill_threaded_)}});
     if (have_exempt_) (void)simple_locked("mf_socket_exempt", json{{"entries", exempt_to_json(exempt_)}});
+    if (have_maint_) (void)simple_locked("mf_maint", maint_to_json(maint_, maint::registry().running()));
     if (have_egress_) {
       std::string e;
       if (!send_egress_locked(e)) log::warn("memf: egress after the bpf restart: ", e);
@@ -485,6 +513,8 @@ class RemoteMemfProbe final : public memf::Probe {
   std::vector<memf::JitInode> kill_threaded_;
   bool have_exempt_ = false;
   std::vector<memf::SocketExempt> exempt_;
+  bool have_maint_ = false;
+  std::vector<maint::Tool> maint_;
   bool have_egress_ = false;
   memf::EgressConfig egress_;
 };

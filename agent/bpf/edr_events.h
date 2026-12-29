@@ -55,6 +55,10 @@ struct edr_head {
   __u32 uid;
   __u64 ts;   /* CLOCK_MONOTONIC ns */
   char comm[EDR_COMM_MAX];
+  /* The package manager the process runs below (maint.bpf.h, Phase 27a):
+     its tool id and thread group id, 0 for none. */
+  __u32 maint_tool;
+  __u32 maint_pid;
 };
 
 struct edr_exec {

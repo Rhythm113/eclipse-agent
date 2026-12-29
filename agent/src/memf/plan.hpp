@@ -56,7 +56,7 @@ constexpr const char* kSyscallPrefix = "__arm64_sys_";
 #else
 constexpr const char* kSyscallPrefix = "__x64_sys_";
 #endif
-extern const AlwaysProgram kAlwaysPrograms[10];
+extern const AlwaysProgram kAlwaysPrograms[12];
 
 /* BPF LSM programs that guard the agent's own links and maps (D178),
    loaded with tier A when they attach; their absence is not fatal. */

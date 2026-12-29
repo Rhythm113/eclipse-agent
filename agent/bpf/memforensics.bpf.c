@@ -33,6 +33,9 @@
  *               parent for S6; suspicion, executable ranges and the web
  *               tree passed to children), sched_process_exec (a new image
  *               starts with no executable ranges)
+ *   kprobe      security_bprm_check, and raw_tp sched_process_exit: the
+ *               maintenance lineage of maint.bpf.h (Phase 27a); hits and
+ *               tamper records name the package manager they run below
  *   lsm         bpf and bpf_map, where the BPF LSM is active: another
  *               process detaching our links or writing our maps (D178)
  *
@@ -66,6 +69,7 @@
 #include <bpf/bpf_endian.h>
 
 #include "memf_events.h"
+#include "maint.bpf.h"
 
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
 
@@ -708,6 +712,7 @@ static __always_inline struct mf_hit *begin(struct task_struct *t, __u32 hook, _
   __builtin_memset(e->origins, 0, sizeof(e->origins));
   e->pcomm[0] = 0;
   e->path[0] = 0;
+  e->maint_pid = 0;
   e->type = MF_EV_HIT;
   e->hook = hook;
   e->pid = id >> 32;
@@ -722,6 +727,14 @@ static __always_inline struct mf_hit *begin(struct task_struct *t, __u32 hook, _
   struct task_struct *p = BPF_CORE_READ(t, real_parent);
   if (p) bpf_probe_read_kernel_str(e->pcomm, sizeof(e->pcomm), __builtin_preserve_access_index(&p->comm));
   return e;
+}
+
+/* The package manager the caller runs below, just before a hit is sent. */
+static __always_inline void maintenance(struct mf_hit *e) {
+  __u32 tool, root;
+  mt_tag(&tool, &root);
+  e->maint_tool = tool;
+  e->maint_pid = root;
 }
 
 /* What an address points into, filled by bpf_find_vma's callback. */
@@ -1022,6 +1035,7 @@ static __always_inline int finish(struct mf_cfg *c, struct task_struct *t, struc
     bpf_ringbuf_discard(e, 0);
     return deny;
   }
+  maintenance(e);
   bpf_ringbuf_submit(e, 0);
   return deny;
 }
@@ -1511,6 +1525,7 @@ static __always_inline int on_memfd(__u64 name, __u64 flags, __s32 nr) {
   e->fd = (__u32)flags;
   if (web) e->flags |= MF_F_WEB;
   if (bpf_probe_read_user_str(e->path, sizeof(e->path), (void *)name) < 0) e->path[0] = 0;
+  maintenance(e);
   bpf_ringbuf_submit(e, 0);
   return 0;
 }
@@ -1534,6 +1549,10 @@ static __always_inline void tamper(__u32 kind, __u32 sig, __u32 target) {
   e->target = target;
   e->ts = bpf_ktime_get_ns();
   bpf_get_current_comm(e->comm, sizeof(e->comm));
+  __u32 tool, root;
+  mt_tag(&tool, &root);
+  e->maint_tool = tool;
+  e->maint_pid = root;
   bpf_ringbuf_submit(e, 0);
 }
 
@@ -1549,7 +1568,7 @@ static __always_inline int agent_caller(struct mf_cfg *c) {
 }
 
 static __always_inline int our_name(const char *n) {
-  return starts(n, "mf_", 3) || starts(n, "eg_", 3);
+  return starts(n, "mf_", 3) || starts(n, "eg_", 3) || starts(n, "mt_", 3);
 }
 
 /*
@@ -1785,6 +1804,7 @@ SEC("raw_tp/sched_process_exec")
 int BPF_PROG(mf_execd, struct task_struct *p, int old_pid, struct linux_binprm *bprm) {
   (void)old_pid;
   struct mf_cfg *c = config();
+  mt_exec(); /* the lineage is kept in every mode */
   if (!c || c->mode == MF_MODE_OFF) return 0;
   __u32 tgid = BPF_CORE_READ(p, tgid);
   bpf_map_delete_elem(&mf_gen, &tgid);
@@ -1813,6 +1833,7 @@ static __always_inline struct mf_hit *eg_begin(__u32 hook) {
   e->comm[0] = 0;
   e->pcomm[0] = 0;
   e->path[0] = 0;
+  e->maint_pid = 0;
   e->type = MF_EV_HIT;
   e->hook = hook;
   e->nr = -1;

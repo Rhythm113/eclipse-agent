@@ -20,10 +20,12 @@
 #include <string>
 #include <vector>
 
+#include "core/maint.hpp"
+
 namespace eclipse::edr {
 
 struct ProbeState {
-  std::string name;  /* exec, connect_listen, accept, file, exit; dns_udp, dns_udp6, dns_tcp */
+  std::string name;  /* exec, connect_listen, accept, file, exit, maint, maint_exit; dns_udp, dns_udp6, dns_tcp */
   bool attached = false;
   std::string error; /* why it is not attached */
 };
@@ -57,6 +59,14 @@ class Probe {
   /* Which record kinds the kernel side emits (EDR_KIND_* bits); 0 makes
      the probes return at once. */
   virtual bool set_kinds(std::uint32_t kinds) = 0;
+
+  /* Phase 27a: the package managers whose descendants the kernel tags, and
+     those already running. false when this probe cannot. */
+  virtual bool set_maint(const std::vector<maint::Tool>& tools, const std::vector<maint::Seed>& seeds) {
+    (void)tools;
+    (void)seeds;
+    return false;
+  }
 
   /* Records lost because the ring buffer was full, since load. */
   virtual std::uint64_t drops() const = 0;

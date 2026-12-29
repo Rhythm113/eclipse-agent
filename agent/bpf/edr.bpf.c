@@ -18,6 +18,8 @@
  *   dns     kprobes on udp_sendmsg, udpv6_sendmsg and tcp_sendmsg: the
  *           first bytes of a message sent to port 53 (the question; the
  *           agent parses it). Attached only while DNS logging is on.
+ *   maint   maint.bpf.h: the package manager a process runs below, put in
+ *           every record (Phase 27a)
  * Records go to one ring buffer; when it is full the record is counted in
  * edr_drops instead. Built once with clang as a CO-RE object: the kernel
  * structures below list only the fields used and are relocated against
@@ -43,6 +45,7 @@
 #include <bpf/bpf_endian.h>
 
 #include "edr_events.h"
+#include "maint.bpf.h"
 
 /*
  * The kprobes read their arguments with BPF_KPROBE and BPF_KRETPROBE, so
@@ -297,6 +300,10 @@ static __always_inline void head(struct edr_head *h, __u32 type) {
   h->uid = (__u32)bpf_get_current_uid_gid();
   h->ts = bpf_ktime_get_ns();
   bpf_get_current_comm(h->comm, sizeof(h->comm));
+  __u32 tool, root;
+  mt_tag(&tool, &root);
+  h->maint_tool = tool;
+  h->maint_pid = root;
 }
 
 /*
@@ -353,6 +360,7 @@ static __always_inline __u32 session_id(struct task_struct *t) {
 SEC("raw_tp/sched_process_exec")
 int BPF_PROG(edr_exec, struct task_struct *p, int old_pid, struct linux_binprm *bprm) {
   (void)old_pid;
+  mt_exec(); /* whatever is reported now, so a tool that is running is known later */
   struct edr_cfg *c = config();
   if (!c) return 0;
   __u32 auid = login_uid(p);

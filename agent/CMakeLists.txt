@@ -148,6 +148,7 @@ add_library(eclipse_agent_core STATIC
   src/transport/spool.cpp
   src/enroll/enroll.cpp
   src/core/process.cpp
+  src/core/maint.cpp
   src/core/state.cpp
   src/core/http.cpp
   src/collectors/system.cpp
@@ -271,7 +272,7 @@ if(LIBBPF_FOUND)
               ${edr_includes} -I${CMAKE_CURRENT_SOURCE_DIR}/bpf
               -c ${CMAKE_CURRENT_SOURCE_DIR}/bpf/${name}.bpf.c -o ${obj}
       ${strip_cmd}
-      DEPENDS bpf/${name}.bpf.c bpf/${header}
+      DEPENDS bpf/${name}.bpf.c bpf/${header} bpf/maint.bpf.h bpf/maint_events.h
       COMMENT "Compiling the ${name} eBPF object"
       VERBATIM)
     set(${var} ${obj} PARENT_SCOPE)
@@ -332,6 +333,7 @@ if(ECLIPSE_BUILD_TESTS)
     tests/runner.cpp
     tests/test_frame.cpp
     tests/test_config.cpp
+    tests/test_maint.cpp
     tests/test_system.cpp
     tests/test_transport.cpp
     tests/test_esc.cpp

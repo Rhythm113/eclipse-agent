@@ -104,6 +104,7 @@ struct Exec {
   std::vector<std::string> argv;
   std::string parent; /* path or name of the parent program */
   std::string source; /* ebpf, audit */
+  nlohmann::json maint; /* core/maint.hpp describe(), null outside maintenance */
 };
 
 /* Where commands come from right now. */

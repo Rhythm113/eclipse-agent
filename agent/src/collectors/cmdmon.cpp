@@ -19,6 +19,7 @@
 #include "collectors/modules.hpp"
 #include "core/fsutil.hpp"
 #include "core/log.hpp"
+#include "core/maint.hpp"
 #include "core/privops.hpp"
 #include "edr/edr.hpp"
 
@@ -384,6 +385,7 @@ bool Engine::emit_exec(const Cmd& c, std::optional<int> code, std::optional<int>
             {"top", c.top},
             {"source", e.source},
             {"duration_ms", std::max<std::int64_t>(0, ts - c.start)}};
+  if (e.maint.is_object()) f["maint"] = e.maint;
   std::string end;
   if (code) {
     f["exit"] = *code;
@@ -898,6 +900,7 @@ void CommandCollector::tick(std::int64_t wall_ms, Sink& sink) {
     rules_at_ = 0;
   }
   if (sk_.mcast >= 0) {
+    if (rules_) maint::registry().refresh(mono_now_ms());
     std::vector<AuditExecs::Done> done;
     execs_.flush(mono_now_ms(), done);
     deliver(done, sink);
@@ -950,6 +953,12 @@ void CommandCollector::deliver(std::vector<AuditExecs::Done>& done, Sink& sink) 
         }
       }
     }
+    /* No kernel tag here (Phase 27a): /proc, from the parent when the
+       command has already ended. */
+    auto& reg = maint::registry();
+    auto m = reg.lineage(d.e.pid);
+    if (m.id == 0 && d.e.ppid != kNoAuid) m = reg.lineage(d.e.ppid);
+    if (m.id != 0) d.e.maint = reg.describe(m, "proc");
     engine_->exec(d.e, sink);
   }
 }

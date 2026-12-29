@@ -125,6 +125,8 @@ bool decode_hit(const void* data, std::size_t size, Hit& out) {
   out.family = r.family;
   out.rport = r.rport;
   std::memcpy(out.raddr, r.raddr, sizeof out.raddr);
+  out.maint_tool = r.maint_tool;
+  out.maint_pid = r.maint_pid;
   std::uint32_t n = std::min<std::uint32_t>(r.norigins, MF_ORIGINS);
   for (std::uint32_t i = 0; i < n; ++i) {
     Origin o;
@@ -161,6 +163,8 @@ bool decode_tamper(const void* data, std::size_t size, Tamper& out) {
   out.sig = r.sig;
   out.target = r.target;
   out.ts = r.ts;
+  out.maint_tool = r.maint_tool;
+  out.maint_pid = r.maint_pid;
   out.comm = cstr(r.comm, MF_COMM_MAX);
   return true;
 }

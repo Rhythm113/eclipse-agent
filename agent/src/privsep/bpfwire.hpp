@@ -11,10 +11,12 @@
 #pragma once
 
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
 
+#include "core/maint.hpp"
 #include "edr/probe.hpp"
 #include "memf/probe.hpp"
 
@@ -31,6 +33,10 @@ std::vector<memf::JitInode> inodes_from_json(const nlohmann::json& j);
 
 nlohmann::json exempt_to_json(const std::vector<memf::SocketExempt>& v);
 std::vector<memf::SocketExempt> exempt_from_json(const nlohmann::json& j);
+
+/* Phase 27a: {tools: [[ino, dev, tool]], seeds: [[pid, start, tool]]}. */
+nlohmann::json maint_to_json(const std::vector<maint::Tool>& tools, const std::vector<maint::Seed>& seeds);
+std::pair<std::vector<maint::Tool>, std::vector<maint::Seed>> maint_from_json(const nlohmann::json& j);
 
 nlohmann::json egress_to_json(const memf::EgressConfig& c);
 memf::EgressConfig egress_from_json(const nlohmann::json& j);

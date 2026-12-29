@@ -125,12 +125,14 @@ struct mf_hit {
   __u16 rport;
   __u8 raddr[16];
   __u32 regs_words;
-  __u32 pad;
+  __u32 maint_tool; /* the package manager it runs below (maint.bpf.h, 27a), 0 for none */
   struct mf_origin origins[MF_ORIGINS];
   __u64 regs[MF_REGS];
   char comm[MF_COMM_MAX];
   char pcomm[MF_COMM_MAX];
   char path[MF_PATH_MAX]; /* exec: the file; memfd: its name */
+  __u32 maint_pid; /* that package manager's thread group id */
+  __u32 pad;
 };
 
 /* Kinds of tamper record. */
@@ -149,6 +151,8 @@ struct mf_tamper {
   __u32 target; /* the process, or for MF_T_BPF the link or map id */
   __u64 ts;
   char comm[MF_COMM_MAX];
+  __u32 maint_tool; /* as in mf_hit, of the sender */
+  __u32 maint_pid;
 };
 
 /* Modes in mf_cfg.mode. */

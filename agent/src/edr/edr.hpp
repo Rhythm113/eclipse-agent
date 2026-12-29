@@ -70,6 +70,9 @@ struct Record {
   std::uint32_t ses = 0xffffffffu;
   std::string tty;              /* exec: "pts/0", "tty1", or empty */
   std::uint32_t exit_code = 0;  /* exit: the wait status */
+  /* The package manager it runs below (core/maint.hpp), 0 for none. */
+  std::uint32_t maint_tool = 0;
+  std::uint32_t maint_pid = 0;
 };
 
 /* Decodes one record; false for a short or unknown one. */

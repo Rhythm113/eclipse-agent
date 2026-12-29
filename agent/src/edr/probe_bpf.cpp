@@ -55,6 +55,7 @@
 #include "core/log.hpp"
 #include "edr/bpf_env.hpp"
 #include "edr/btf_fix.hpp"
+#include "edr/maint_maps.hpp"
 #include "edr/probe.hpp"
 #include "edr_bpf_object.hpp"
 #include "edr_events.h"
@@ -110,6 +111,7 @@ struct ProgName {
 constexpr ProgName kProgs[] = {
     {"edr_exec", "exec"},     {"edr_sock_state", "connect_listen"}, {"edr_accept", "accept"},
     {"edr_file_open", "file"}, {"edr_exit", "exit"}};
+constexpr ProgName kMaintProgs[] = {{"mt_check", "maint"}, {"mt_exit", "maint_exit"}};
 constexpr ProgName kDnsProgs[] = {{"edr_dns_udp", "dns_udp"}, {"edr_dns_udp6", "dns_udp6"}, {"edr_dns_tcp", "dns_tcp"}};
 
 class BpfProbe final : public Probe {
@@ -179,37 +181,13 @@ class BpfProbe final : public Probe {
     }
 
     std::size_t attached = 0;
-    for (const auto& pn : kProgs) {
-      ProbeState st;
-      st.name = pn.probe;
-      auto* prog = bpf_object__find_program_by_name(obj_, pn.prog);
-      if (!prog) {
-        st.error = "missing from the object";
-      } else if (skipped_in(base_skip_, pn.prog)) {
-        st.error = base_skip_error_;
-      } else if (skipped_in(skip_, pn.prog)) {
-        st.error = "not loaded by this kernel" + (skip_error_.empty() ? std::string() : ": " + skip_error_);
-      } else {
-        errno = 0;
-        bpf_link* link = bpf_program__attach(prog);
-        if (failed(link)) {
-          const long code = link ? -reinterpret_cast<long>(link) : errno;
-          st.error = std::string("attach failed: ") + std::strerror(static_cast<int>(code ? code : EINVAL));
-          const auto w = take_warning();
-          if (!w.empty()) st.error += " (" + w + ")";
-        } else {
-          links_.push_back(link);
-          st.attached = true;
-          ++attached;
-        }
-      }
-      if (!st.attached) log::warn("edr: probe ", st.name, " unavailable: ", st.error);
-      probes_.push_back(std::move(st));
-    }
+    for (const auto& pn : kProgs) attached += attach_one(pn) ? 1 : 0;
     if (attached == 0) {
       reason = "no eBPF probe could be attached";
       return false;
     }
+    /* Without these the records are the same, with no tag (Phase 27a). */
+    for (const auto& pn : kMaintProgs) (void)attach_one(pn);
 
     for (const auto& pn : kDnsProgs) {
       ProbeState st;
@@ -259,6 +237,12 @@ class BpfProbe final : public Probe {
     const bool ok = bpf_map_update_elem(cfg_fd_, &key, &c, BPF_ANY) == 0;
     if (!(kinds & EDR_KIND_DNS)) detach_dns();
     return ok;
+  }
+
+  bool set_maint(const std::vector<maint::Tool>& tools, const std::vector<maint::Seed>& seeds) override {
+    auto* t = bpf_object__find_map_by_name(obj_, "mt_tools");
+    auto* r = bpf_object__find_map_by_name(obj_, "mt_roots");
+    return t && r && write_maint(bpf_map__fd(t), bpf_map__fd(r), tools, seeds);
   }
 
   std::vector<ProbeState> dns_probes() const override { return dns_probes_; }
@@ -324,6 +308,36 @@ class BpfProbe final : public Probe {
     log::info("edr: libbpf ", libbpf_name(), " cannot read this kernel's BTF; using a downgraded copy (",
               d.type_tags, " type tags, ", d.decl_tags, " decl tags, ", d.enum64s, " 64-bit enums), file probe off");
     return true;
+  }
+
+  /* Attaches one program and lists its state in probes_. */
+  bool attach_one(const ProgName& pn) {
+    ProbeState st;
+    st.name = pn.probe;
+    auto* prog = bpf_object__find_program_by_name(obj_, pn.prog);
+    if (!prog) {
+      st.error = "missing from the object";
+    } else if (skipped_in(base_skip_, pn.prog)) {
+      st.error = base_skip_error_;
+    } else if (skipped_in(skip_, pn.prog)) {
+      st.error = "not loaded by this kernel" + (skip_error_.empty() ? std::string() : ": " + skip_error_);
+    } else {
+      errno = 0;
+      bpf_link* link = bpf_program__attach(prog);
+      if (failed(link)) {
+        const long code = link ? -reinterpret_cast<long>(link) : errno;
+        st.error = std::string("attach failed: ") + std::strerror(static_cast<int>(code ? code : EINVAL));
+        const auto w = take_warning();
+        if (!w.empty()) st.error += " (" + w + ")";
+      } else {
+        links_.push_back(link);
+        st.attached = true;
+      }
+    }
+    if (!st.attached) log::warn("edr: probe ", st.name, " unavailable: ", st.error);
+    const bool ok = st.attached;
+    probes_.push_back(std::move(st));
+    return ok;
   }
 
   void attach_dns() {

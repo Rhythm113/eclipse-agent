@@ -231,6 +231,8 @@ bool decode(const void* data, std::size_t size, Record& out) {
   out.uid = h.uid;
   out.ts_ns = h.ts;
   out.comm = collectors::printable(cstr(h.comm, sizeof(h.comm)), EDR_COMM_MAX);
+  out.maint_tool = h.maint_tool;
+  out.maint_pid = h.maint_pid;
   switch (h.type) {
     case EDR_EV_EXEC: {
       if (size < sizeof(edr_exec)) return false;

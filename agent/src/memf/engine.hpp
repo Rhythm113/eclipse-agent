@@ -45,12 +45,14 @@ struct Hit {
   std::vector<std::uint64_t> regs;
   std::string comm, pcomm, path;
   std::string cmdline; /* S8 exec hits: the new program's command line (cmdline_text) */
+  std::uint32_t maint_tool = 0, maint_pid = 0; /* the package manager it runs below (core/maint.hpp) */
 };
 
 struct Tamper {
   std::uint32_t kind = 0, pid = 0, uid = 0, sig = 0, target = 0;
   std::uint64_t ts = 0;
   std::string comm;
+  std::uint32_t maint_tool = 0, maint_pid = 0;
 };
 
 /* The record type (MF_EV_*), or 0 for a record too short to hold one. */

@@ -190,6 +190,7 @@ br '{"op":"mf_config","args":{"mode":1,"combo":5,"web_uids":[33,996]}}' config
 br '{"op":"mf_jit","args":{"inodes":[[1234567,2049]]}}' jit
 br '{"op":"mf_socket_exempt","args":{"entries":[[1234567,2049,8080]]}}' exempt
 br '{"op":"mf_egress","args":{"services":[{"cgid":77,"id":1,"accepted":true,"path":"/sys/fs/cgroup/system.slice/nginx.service"}],"allow":[{"cgid":77,"addr":"00000000000000000000ffff7f000001","prefix":128,"ports":[5432]}],"nets":[{"addr":"00000000000000000000ffff0a000000","prefix":104,"flags":1}]}}' egress
+br '{"op":"edr_maint","args":{"tools":[[1234567,2049,1]],"seeds":[[4321,987654,3]]}}' maint
 br '{"op":"mf_mark","args":{"pid":4321,"bits":128}}' mark
 cr() { printf '%s' "$1" | seed fuzz_collectreq "$2"; }
 cr '{"id":1,"op":"file_open","args":{"path":"/var/log/auth.log"}}' file-open

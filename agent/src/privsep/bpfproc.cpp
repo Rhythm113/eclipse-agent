@@ -23,8 +23,10 @@
 #include <memory>
 
 #include "core/log.hpp"
+#include "core/maint.hpp"
 #include "edr/bpf_env.hpp"
 #include "edr/probe.hpp"
+#include "maint_events.h"
 #include "memf/probe.hpp"
 #include "memf_events.h"
 #include "privsep/bpfwire.hpp"
@@ -63,6 +65,23 @@ bool tuple_list(const json& a, bool with_port) {
     if (!t.is_array() || t.size() != (with_port ? 3u : 2u)) return false;
     if (!is_u64(t[0]) || !is_u32(t[1])) return false;
     if (with_port && !is_u16(t[2])) return false;
+  }
+  return true;
+}
+
+/* Phase 27a: [[ino, dev, tool]] and [[pid, start, tool]]. */
+bool maint_ok(const json& a) {
+  if (!a.contains("tools") || !a.contains("seeds")) return false;
+  const json& tools = a.at("tools");
+  const json& seeds = a.at("seeds");
+  if (!tools.is_array() || tools.size() > MT_TOOLS_MAX || !seeds.is_array() || seeds.size() > maint::kMaxSeeds) return false;
+  const auto tool = [](const json& v) { return is_u32(v) && maint::known(v.get<std::uint32_t>()) != nullptr; };
+  for (const auto& t : tools) {
+    if (!t.is_array() || t.size() != 3 || !is_u64(t[0]) || !is_u32(t[1]) || !tool(t[2])) return false;
+  }
+  for (const auto& s : seeds) {
+    if (!s.is_array() || s.size() != 3 || !is_u32(s[0]) || s[0].get<std::uint64_t>() <= 1 || !is_u64(s[1]) || !tool(s[2]))
+      return false;
   }
   return true;
 }
@@ -143,6 +162,7 @@ struct OpName {
 constexpr OpName kOps[] = {{"hello", BpfOp::Hello},
                            {"edr_open", BpfOp::EdrOpen},
                            {"edr_kinds", BpfOp::EdrKinds},
+                           {"edr_maint", BpfOp::EdrMaint},
                            {"edr_status", BpfOp::EdrStatus},
                            {"mf_open", BpfOp::MfOpen},
                            {"mf_config", BpfOp::MfConfig},
@@ -150,6 +170,7 @@ constexpr OpName kOps[] = {{"hello", BpfOp::Hello},
                            {"mf_jit", BpfOp::MfJit},
                            {"mf_kill_threaded", BpfOp::MfKillThreaded},
                            {"mf_socket_exempt", BpfOp::MfSocketExempt},
+                           {"mf_maint", BpfOp::MfMaint},
                            {"mf_mark", BpfOp::MfMark},
                            {"mf_egress", BpfOp::MfEgress},
                            {"mf_status", BpfOp::MfStatus},
@@ -187,6 +208,11 @@ class BpfServer {
         const bool ok = edr_->set_kinds(r.args.at("kinds").get<std::uint32_t>());
         return {{"ok", ok}, {"dns_probes", states_to_json(edr_->dns_probes())}};
       }
+      case BpfOp::EdrMaint: {
+        if (!edr_) return not_open("edr");
+        const auto [tools, seeds] = maint_from_json(r.args);
+        return {{"ok", edr_->set_maint(tools, seeds)}};
+      }
       case BpfOp::EdrStatus:
         if (!edr_) return not_open("edr");
         return {{"ok", true},
@@ -221,6 +247,11 @@ class BpfServer {
       case BpfOp::MfSocketExempt:
         if (!mf_) return not_open("memf");
         return {{"ok", mf_->set_socket_exempt(exempt_from_json(r.args.at("entries")))}};
+      case BpfOp::MfMaint: {
+        if (!mf_) return not_open("memf");
+        const auto [tools, seeds] = maint_from_json(r.args);
+        return {{"ok", mf_->set_maint(tools, seeds)}};
+      }
       case BpfOp::MfMark:
         if (!mf_) return not_open("memf");
         return {{"ok", mf_->mark(r.args.at("pid").get<std::uint32_t>(), r.args.at("bits").get<std::uint32_t>())}};
@@ -379,6 +410,13 @@ bool parse_bpf_request(std::string_view msg, BpfRequest& out, std::string& err) 
     case BpfOp::MfSocketExempt:
       if (!a.contains("entries") || !tuple_list(a.at("entries"), true)) {
         err = "bad socket exemption list";
+        return false;
+      }
+      return true;
+    case BpfOp::EdrMaint:
+    case BpfOp::MfMaint:
+      if (!maint_ok(a)) {
+        err = "bad package manager list";
         return false;
       }
       return true;

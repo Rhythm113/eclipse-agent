@@ -23,10 +23,12 @@
 #include <string>
 #include <vector>
 
+#include "core/maint.hpp"
+
 namespace eclipse::memf {
 
 struct HookState {
-  std::string name; /* mprotect, mmap, connect, exec, creds, dup, dup2, dup3, memfd, ptrace, vmwrite, uring, signal, fork */
+  std::string name; /* mprotect, mmap, connect, exec, creds, dup, dup2, dup3, memfd, ptrace, vmwrite, uring, signal, fork, execd, maint, maint_exit */
   bool attached = false;
   std::string error;
   std::string via; /* a fallback that attached in place of the tracepoint */
@@ -157,6 +159,12 @@ class Probe {
   virtual bool set_socket_exempt(const std::vector<SocketExempt>& entries) {
     (void)entries;
     return true;
+  }
+  /* Phase 27a: as edr::Probe::set_maint. */
+  virtual bool set_maint(const std::vector<maint::Tool>& tools, const std::vector<maint::Seed>& seeds) {
+    (void)tools;
+    (void)seeds;
+    return false;
   }
   /* The longest a process stays stopped before the watchdog resumes it. */
   virtual void set_freeze_max_ms(int ms) { (void)ms; }

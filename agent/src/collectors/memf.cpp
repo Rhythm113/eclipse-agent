@@ -31,6 +31,7 @@
 #include "core/fsutil.hpp"
 #include "core/load.hpp"
 #include "core/log.hpp"
+#include "core/maint.hpp"
 #include "core/privops.hpp"
 #include "memf/bundle.hpp"
 #include "memf/deadman.hpp"
@@ -374,6 +375,8 @@ void MemfCollector::start(std::int64_t wall_ms, Sink& sink) {
     refresh_socket_exempt(wall_ms);
     apply_mode();
     refresh_jit(wall_ms);
+    maint_gen_ = 0;
+    refresh_maint();
     log::info("memforensics: tier ", std::string(1, info_.tier), " (", info_.flavour, ")");
   } else {
     log::warn("memforensics: no eBPF tier: ", reason_, "; tier C (audit and /proc scanner)");
@@ -486,6 +489,29 @@ void MemfCollector::refresh_jit(std::int64_t wall_ms) {
     return;
   }
   jit_ino_ = std::move(ino);
+}
+
+void MemfCollector::refresh_maint() {
+  auto& reg = maint::registry();
+  reg.refresh(mono_now_ms());
+  const auto gen = reg.generation();
+  if (!probe_ || gen == maint_gen_) return;
+  /* A new probe did not see what is already running start. */
+  const auto seeds = maint_gen_ == 0 ? reg.running() : std::vector<maint::Seed>{};
+  maint_gen_ = gen;
+  /* Not tried again: a bpf process that was away gets them when it is back
+     (privsep/bpfclient.cpp), and a kernel that refuses will refuse again. */
+  maint_ok_ = probe_->set_maint(reg.tools(), seeds);
+  if (!maint_ok_) log::warn("memforensics: the kernel did not take the package managers; events have no maintenance tag");
+}
+
+nlohmann::json MemfCollector::maint_of(std::uint32_t id, std::uint32_t root, std::uint32_t pid, std::uint32_t ppid,
+                                       char tier) const {
+  auto& reg = maint::registry();
+  if (tier != 'C') return reg.describe({id, root}, "kernel");
+  auto m = reg.lineage(pid);
+  if (m.id == 0) m = reg.lineage(ppid);
+  return reg.describe(m, "proc");
 }
 
 /* PLAN 23d: the S3 exemptions. Each program is re-stated like refresh_jit,
@@ -1270,6 +1296,8 @@ void MemfCollector::handle_hit(memf::Hit h, char tier, std::int64_t wall_ms, Sin
   /* The event. */
   nlohmann::json f = memf::hit_fields(h, mode_name(eff), tier);
   if (h.hook == 0) f["hook"] = "scan";
+  /* The packet hooks do not run in the process, so /proc answers for them. */
+  if (auto m = maint_of(h.maint_tool, h.maint_pid, h.pid, h.ppid, net ? 'C' : tier); m.is_object()) f["maint"] = std::move(m);
   if (!h.cmdline.empty()) f["cmdline"] = h.cmdline;
   if (!learned_f.empty()) f["learned"] = learned_f;
   if (net) {
@@ -1387,6 +1415,7 @@ void MemfCollector::handle_tamper(const memf::Tamper& t, std::int64_t wall_ms, S
                {"comm", t.comm},
                {"target", t.target},
                {"tree", memf::process_tree(proc_root_, static_cast<int>(t.pid))}};
+  if (auto m = maint_of(t.maint_tool, t.maint_pid, t.pid, 0, 'A'); m.is_object()) ev.fields["maint"] = std::move(m);
   if (t.kind == MF_T_SIGNAL) {
     ev.fields["signal"] = t.sig;
   } else if (t.kind == MF_T_PTRACE) {
@@ -1484,6 +1513,7 @@ void MemfCollector::housekeeping(std::int64_t wall_ms, Sink& sink) {
   }
 
   if (wall_ms - jit_at_ >= L::kJitRefreshMs) refresh_jit(wall_ms);
+  refresh_maint(); /* looks at the disk every maint::kRefreshMs */
   if (wall_ms - sx_at_ >= L::kJitRefreshMs) refresh_socket_exempt(wall_ms);
   if (wall_ms - egress_at_ >= L::kEgressRefreshMs) refresh_egress(wall_ms);
 }
@@ -1723,6 +1753,7 @@ void MemfCollector::tick(std::int64_t wall_ms, Sink& sink) {
   save_learned(wall_ms, false);
   housekeeping(wall_ms, sink);
   if (!probe_) {
+    refresh_maint();
     if (!no_audit_) {
       if (sk_.mcast < 0 && wall_ms - audit_at_ >= L::kAuditRetryMs) {
         audit_at_ = wall_ms;
@@ -1804,6 +1835,8 @@ void MemfCollector::publish(Sink& sink, bool notify) {
       s["scan_every_sec"] = scan_every_sec_ ? scan_every_sec_ : opt_.scan_interval_sec;
     }
     s["web_users"] = web_users_found_;
+    /* Phase 27a: who names the package manager in "maint", kernel or /proc. */
+    s["maintenance"] = {{"kernel", probe_ && maint_ok_}, {"tools", maint::registry().tools().size()}};
     {
       /* 27c.2, D396: the learned lists, bounded, for review on the dashboard. */
       const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(

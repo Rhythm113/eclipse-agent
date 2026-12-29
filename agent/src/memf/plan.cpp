@@ -22,7 +22,7 @@ std::string prefix(const std::string& flavour) {
 
 }
 
-const AlwaysProgram kAlwaysPrograms[10] = {{"mf_dup", "dup", "mf_dup_k", "dup", true},
+const AlwaysProgram kAlwaysPrograms[12] = {{"mf_dup", "dup", "mf_dup_k", "dup", true},
                                           {"mf_dup2", "dup2", "mf_dup2_k", "dup2", true},
                                           {"mf_dup3", "dup3", "mf_dup3_k", "dup3", true},
                                           {"mf_memfd", "memfd", "mf_memfd_k", "memfd_create", false},
@@ -31,7 +31,9 @@ const AlwaysProgram kAlwaysPrograms[10] = {{"mf_dup", "dup", "mf_dup_k", "dup", 
                                           {"mf_uring", "uring", "mf_uring_k", "io_uring_setup", false},
                                           {"mf_signal", "signal"},
                                           {"mf_fork", "fork"},
-                                          {"mf_execd", "execd"}};
+                                          {"mf_execd", "execd"},
+                                          {"mt_check", "maint"},
+                                          {"mt_exit", "maint_exit"}};
 
 std::vector<std::string> LoadAttempt::programs() const {
   const std::string fv_s = fv ? "1" : "0";

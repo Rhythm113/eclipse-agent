@@ -1577,7 +1577,48 @@ TEST_CASE("memf kernel probe") {
   if (!hits.empty()) {
     CHECK_EQ(hits[0].hook, static_cast<std::uint32_t>(MF_HOOK_MMAP));
     CHECK((hits[0].signals & MF_S1) != 0);
+    CHECK_EQ(hits[0].maint_tool, 0u);
   }
+
+  /* The same below a running package manager (PLAN 16.2.6): the hit names it. */
+  int go[2];
+  CHECK(::pipe(go) == 0);
+  pid_t d = ::fork();
+  if (d == 0) {
+    char x = 0;
+    if (::read(go[0], &x, 1) != 1) ::_exit(3);
+    const pid_t kid = ::fork();
+    if (kid == 0) {
+      as_nobody();
+      void* m = ::mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      ::_exit(m == MAP_FAILED ? 4 : 0);
+    }
+    int ks = 0;
+    ::waitpid(kid, &ks, 0);
+    ::_exit(WIFEXITED(ks) ? WEXITSTATUS(ks) : 9);
+  }
+  memf::Stat ds;
+  const auto dstat = fs::read_file("/proc/" + std::to_string(d) + "/stat", 4096);
+  CHECK(dstat && memf::parse_stat(*dstat, ds));
+  CHECK(p->set_maint({}, {{static_cast<std::uint32_t>(d), ds.start_time, 7}}));
+  CHECK(::write(go[1], "g", 1) == 1);
+  ::waitpid(d, &st, 0);
+  CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  ::close(go[0]);
+  ::close(go[1]);
+  int below = 0;
+  for (int waited = 0; waited < 2000 && below == 0; waited += 50) {
+    pollfd pf{p->fd(), POLLIN, 0};
+    ::poll(&pf, 1, 50);
+    p->consume([&](const void* data, std::size_t size) {
+      memf::Hit h;
+      if (!memf::decode_hit(data, size, h) || h.ppid != static_cast<std::uint32_t>(d)) return;
+      ++below;
+      CHECK_EQ(h.maint_tool, 7u);
+      CHECK_EQ(h.maint_pid, static_cast<std::uint32_t>(d));
+    });
+  }
+  CHECK_EQ(below, 1);
 
   /* The stack made executable: high, so the kernel stops the child. */
   pid_t c = ::fork();

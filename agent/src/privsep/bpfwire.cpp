@@ -123,6 +123,38 @@ std::vector<memf::JitInode> inodes_from_json(const json& j) {
   return out;
 }
 
+json maint_to_json(const std::vector<maint::Tool>& tools, const std::vector<maint::Seed>& seeds) {
+  json t = json::array(), s = json::array();
+  for (const auto& x : tools) t.push_back(json::array({x.ino, x.dev, x.id}));
+  for (const auto& x : seeds) s.push_back(json::array({x.pid, x.start, x.id}));
+  return {{"tools", std::move(t)}, {"seeds", std::move(s)}};
+}
+
+std::pair<std::vector<maint::Tool>, std::vector<maint::Seed>> maint_from_json(const json& j) {
+  std::pair<std::vector<maint::Tool>, std::vector<maint::Seed>> out;
+  if (!j.is_object()) return out;
+  const auto each = [&](const char* key, auto&& fn) {
+    if (!j.contains(key) || !j.at(key).is_array()) return;
+    for (const auto& t : j.at(key)) {
+      if (!t.is_array() || t.size() != 3 || !t[0].is_number_unsigned() || !t[1].is_number_unsigned() ||
+          !t[2].is_number_unsigned())
+        continue;
+      fn(t[0].template get<std::uint64_t>(), t[1].template get<std::uint64_t>(), t[2].template get<std::uint32_t>());
+    }
+  };
+  each("tools", [&](std::uint64_t ino, std::uint64_t dev, std::uint32_t id) {
+    maint::Tool t;
+    t.ino = ino;
+    t.dev = static_cast<std::uint32_t>(dev);
+    t.id = id;
+    out.first.push_back(std::move(t));
+  });
+  each("seeds", [&](std::uint64_t pid, std::uint64_t start, std::uint32_t id) {
+    out.second.push_back({static_cast<std::uint32_t>(pid), start, id});
+  });
+  return out;
+}
+
 json exempt_to_json(const std::vector<memf::SocketExempt>& v) {
   json a = json::array();
   for (const auto& x : v) a.push_back(json::array({x.ino, x.dev, x.port}));
