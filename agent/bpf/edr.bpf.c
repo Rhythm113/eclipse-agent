@@ -15,6 +15,8 @@
  *           most once a minute with the number of connections it stands for
  *   file    fentry on security_file_open: regular files opened for
  *           writing below the watched prefixes, path from bpf_d_path
+ *   rename, link, symlink, mode   change.bpf.h: the same places changed
+ *           without opening a file, and setuid bits set anywhere (Phase 27g)
  *   dns     kprobes on udp_sendmsg, udpv6_sendmsg and tcp_sendmsg: the
  *           first bytes of a message sent to port 53 (the question; the
  *           agent parses it). Attached only while DNS logging is on.
@@ -505,6 +507,8 @@ static __always_inline int watched(const char *s) {
          prefix(s, "/home/", 6) || prefix(s, "/var/spool/cron", 15);
 }
 
+#include "change.bpf.h"
+
 SEC("fentry/security_file_open")
 int BPF_PROG(edr_file_open, struct file *file) {
   if (!(file->f_mode & EDR_FMODE_WRITE)) return 0;
@@ -519,7 +523,9 @@ int BPF_PROG(edr_file_open, struct file *file) {
   if (!s) return 0;
   long n = bpf_d_path(&file->f_path, s->path, sizeof(s->path));
   if (n <= 0) return 0;
-  if (!watched(s->path)) return 0;
+  /* A setuid file is of interest wherever it is: it can be created with the
+     bit, which no mode change shows. */
+  if (!chg_setid(mode) && !watched(s->path)) return 0;
 
   struct edr_file *e = bpf_ringbuf_reserve(&edr_events, sizeof(*e), 0);
   if (!e) {
@@ -528,7 +534,7 @@ int BPF_PROG(edr_file_open, struct file *file) {
   }
   head(&e->h, EDR_EV_FILE);
   e->flags = file->f_mode;
-  e->pad = 0;
+  e->mode = mode;
   if (bpf_probe_read_kernel_str(e->path, sizeof(e->path), s->path) < 0) e->path[0] = 0;
   bpf_ringbuf_submit(e, 0);
   return 0;

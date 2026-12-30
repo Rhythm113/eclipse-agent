@@ -154,6 +154,7 @@ class EdrCollector : public Collector {
   int minute_count_ = 0;
   std::uint64_t suppressed_ = 0;      /* over the per-minute cap, since the last report */
   std::uint64_t suppressed_total_ = 0;
+  std::uint64_t bad_records_ = 0; /* records an error was thrown for */
   std::int64_t last_prune_ = 0;
 
   /* Writes to /etc/passwd: new account names are found on the next tick

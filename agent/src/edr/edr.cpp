@@ -11,6 +11,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/stat.h>
 
 #include <algorithm>
 #include <array>
@@ -219,6 +220,30 @@ std::string tty_name(const std::string& raw) {
   return s;
 }
 
+/* The kernel's rule for a set-id program (fs/attr.c): setgid without group
+   execute does nothing. */
+bool setid_bits(std::uint32_t mode) {
+  return (mode & S_ISUID) != 0 || (mode & (S_ISGID | S_IXGRP)) == (S_ISGID | S_IXGRP);
+}
+
+/* "job\0cron.d\0etc\0" is /etc/cron.d/job. Empty when a name is missing
+   its end or is empty or holds a slash, which no real name does. */
+std::string join_names(const char* names, std::size_t len) {
+  std::string out;
+  std::size_t end = len; /* one past the NUL of the next name */
+  while (end > 0) {
+    if (names[end - 1] != 0) return {};
+    std::size_t begin = end - 1;
+    while (begin > 0 && names[begin - 1] != 0) --begin;
+    const std::string_view name(names + begin, end - 1 - begin);
+    if (name.empty() || name.find('/') != std::string_view::npos) return {};
+    out.push_back('/');
+    out.append(name);
+    end = begin;
+  }
+  return out;
+}
+
 }
 
 bool decode(const void* data, std::size_t size, Record& out) {
@@ -279,6 +304,31 @@ bool decode(const void* data, std::size_t size, Record& out) {
       std::memcpy(&f, data, sizeof(f));
       out.kind = Kind::File;
       out.path = cstr(f.path, sizeof(f.path));
+      out.op = "write";
+      out.mode = f.mode & 07777;
+      out.setid = setid_bits(f.mode);
+      return !out.path.empty();
+    }
+    case EDR_EV_CHANGE: {
+      if (size < sizeof(edr_change)) return false;
+      edr_change c{};
+      std::memcpy(&c, data, sizeof(c));
+      switch (c.op) {
+        case EDR_OP_RENAME: out.op = "rename"; break;
+        case EDR_OP_LINK: out.op = "link"; break;
+        case EDR_OP_SYMLINK: out.op = "symlink"; break;
+        case EDR_OP_MODE: out.op = "mode"; break;
+        default: return false;
+      }
+      out.kind = Kind::File;
+      out.mode = c.mode & 07777;
+      out.owner = c.owner;
+      out.setid = (c.flags & EDR_CHG_SETID) != 0;
+      out.holds = (c.flags & EDR_CHG_HOLDS) != 0;
+      out.source = (c.flags & EDR_CHG_SOURCE) != 0;
+      out.path = join_names(c.names, std::min<std::size_t>(c.len, sizeof(c.names)));
+      /* The names stop before the root: say so, never invent a root. */
+      if (!out.path.empty() && (c.flags & EDR_CHG_PARTIAL)) out.path.insert(0, "/...");
       return !out.path.empty();
     }
     case EDR_EV_DNS: {
@@ -490,6 +540,134 @@ WriteClass classify(std::string_view path) {
   }
   return w;
 }
+
+namespace {
+
+/* n characters from [A-Za-z0-9] that no word has: a digit or a capital. */
+bool random_part(std::string_view s, std::size_t n) {
+  if (s.size() != n) return false;
+  bool odd = false;
+  for (const char c : s) {
+    const bool digit = c >= '0' && c <= '9', upper = c >= 'A' && c <= 'Z';
+    if (!digit && !upper && !(c >= 'a' && c <= 'z')) return false;
+    odd = odd || digit || upper;
+  }
+  return odd;
+}
+
+/*
+ * The names tools make up for a moment before they rename a file into place,
+ * new every time: .NAME.XXXXXX (rsync), CuXXXXXX (ln -f, cp -f), and
+ * .#NAME and 16 hex digits (systemd). The made-up part becomes *, never the
+ * real name: a profile that lists NAME does not cover them.
+ */
+std::string fold_temp(std::string_view path) {
+  const auto slash = path.rfind('/');
+  const std::string_view dir = path.substr(0, slash == std::string_view::npos ? 0 : slash + 1);
+  const std::string_view name = path.substr(dir.size());
+  std::size_t keep = 0;
+  if (name.size() > 8 && name[0] == '.' && name[name.size() - 7] == '.' && random_part(name.substr(name.size() - 6), 6)) {
+    keep = name.size() - 6;
+  } else if (name.size() == 8 && starts(name, "Cu") && random_part(name.substr(2), 6)) {
+    keep = 2;
+  } else if (name.size() > 18 && starts(name, ".#") &&
+             name.substr(name.size() - 16).find_first_not_of("0123456789abcdef") == std::string_view::npos) {
+    keep = name.size() - 16;
+  }
+  if (keep == 0) return std::string(path);
+  return std::string(dir) + std::string(name.substr(0, keep)) + "*";
+}
+
+/*
+ * File names are bytes, and a target goes into JSON: where they are not
+ * UTF-8, every byte above 0x7e becomes '?'.
+ */
+std::string json_safe(std::string s) {
+  try {
+    (void)nlohmann::json(s).dump();
+    return s;
+  } catch (const std::exception&) {
+    for (char& c : s) {
+      if (static_cast<unsigned char>(c) > 0x7e) c = '?';
+    }
+    return s;
+  }
+}
+
+/* The folders above and at the places classify() lists: what a folder or a
+   symbolic link put there may hold, or nullptr. */
+const char* holds_what(const std::string& t) {
+  std::vector<std::string_view> c;
+  const std::size_t n = comps(t, c);
+  if (t == "/var" || t == "/var/spool") return "cron";
+  if (t == "/etc" || t == "/etc/systemd" || t == "/usr/lib/systemd" || t == "/lib/systemd") return "service";
+  /* A home folder: its shell start files and keys come with it. */
+  if (t == "/root" || t == "/home" || (n == 2 && c[0] == "home")) return "startup";
+  return nullptr;
+}
+
+WriteClass classify_change(const Record& r);
+
+} // namespace
+
+std::string setid_target(std::string_view path) {
+  const std::string t = normalise_target(path);
+  std::vector<std::string_view> c;
+  const std::size_t n = comps(t, c);
+  std::string out;
+  for (std::size_t i = 0; i < n; ++i) {
+    std::string_view p = c[i];
+    out.push_back('/');
+    if (i + 1 < n) {
+      const std::size_t digits = p.size() - (p.find_last_not_of("0123456789") + 1);
+      if (p.size() >= 12 && p.find_first_not_of("0123456789abcdef") == std::string_view::npos) {
+        out.push_back('*');
+        continue;
+      }
+      /* containerd-mount1234567, snapshots/1234 */
+      if (digits >= 4 || (digits > 0 && digits == p.size())) {
+        out.append(p.substr(0, p.size() - digits));
+        out.push_back('*');
+        continue;
+      }
+    }
+    out.append(p);
+  }
+  return out;
+}
+
+WriteClass classify(const Record& r) {
+  WriteClass w = classify_change(r);
+  w.target = json_safe(std::move(w.target));
+  return w;
+}
+
+namespace {
+
+WriteClass classify_change(const Record& r) {
+  if (r.setid) return {"persist", "setuid", setid_target(fold_temp(r.path))};
+  /* A write keeps the target it always had: deployed profiles list it. */
+  const std::string path = r.op == "write" ? r.path : fold_temp(r.path);
+  WriteClass w = classify(path);
+  if (r.holds && w.kind != "persist") {
+    const std::string t = normalise_target(path);
+    if (const char* what = holds_what(t)) return {"persist", what, t};
+    /* Only what lies directly in these folders matters to classify(), so
+       one made-up name below tells what they hold. */
+    std::string probe = t + "/x";
+    if (ends(t, "/.ssh")) probe = t + "/authorized_keys";
+    if (ends(t, "/.config")) probe = t + "/systemd/user/x";
+    WriteClass in = classify(probe);
+    if (in.kind == "persist") {
+      in.target = t;
+      return in;
+    }
+  }
+  if (r.source && w.kind != "persist") return {};
+  return w;
+}
+
+} // namespace
 
 bool glob(std::string_view p, std::string_view s) {
   std::size_t pi = 0, si = 0, star = std::string_view::npos, mark = 0;

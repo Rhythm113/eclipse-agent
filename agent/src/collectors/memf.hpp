@@ -213,6 +213,7 @@ class MemfCollector : public Collector {
   bool probe_set_ = false;
   bool no_audit_ = false;
   std::unique_ptr<memf::Probe> probe_;
+  std::uint64_t bad_records_ = 0; /* records an error was thrown for */
   memf::ProbeInfo info_;
   std::string reason_;
 

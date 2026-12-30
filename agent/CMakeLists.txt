@@ -272,7 +272,7 @@ if(LIBBPF_FOUND)
               ${edr_includes} -I${CMAKE_CURRENT_SOURCE_DIR}/bpf
               -c ${CMAKE_CURRENT_SOURCE_DIR}/bpf/${name}.bpf.c -o ${obj}
       ${strip_cmd}
-      DEPENDS bpf/${name}.bpf.c bpf/${header} bpf/maint.bpf.h bpf/maint_events.h
+      DEPENDS bpf/${name}.bpf.c bpf/${header} bpf/change.bpf.h bpf/maint.bpf.h bpf/maint_events.h
       COMMENT "Compiling the ${name} eBPF object"
       VERBATIM)
     set(${var} ${obj} PARENT_SCOPE)

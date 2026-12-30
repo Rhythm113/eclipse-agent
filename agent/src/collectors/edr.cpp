@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <set>
 
@@ -94,6 +95,7 @@ std::string message(const edr::Item& it) {
   if (it.kind == "connect") return "unusual connection from " + path + " to " + host_port(key_text(k, "addr"), key_text(k, "port"));
   if (it.kind == "accept") return "unusual inbound connection to " + path + " on port " + key_text(k, "port");
   if (it.kind == "listen") return path + " listens on unusual " + host_port(key_text(k, "addr"), key_text(k, "port"));
+  if (it.kind == "persist" && key_text(k, "what") == "setuid") return "setuid file " + key_text(k, "target") + " made or changed by " + path;
   if (it.kind == "persist") return "unusual " + key_text(k, "what") + " change " + key_text(k, "target") + " by " + path;
   return "unusual write to " + key_text(k, "target") + " by " + path;
 }
@@ -254,8 +256,15 @@ void EdrCollector::tick(std::int64_t wall_ms, Sink& sink) {
 void EdrCollector::on_readable(std::int64_t wall_ms, Sink& sink) {
   if (!probe_) return;
   probe_->consume([&](const void* data, std::size_t size) {
-    edr::Record r;
-    if (edr::decode(data, size, r)) handle(r, wall_ms, sink);
+    /* An error stays with its record. Were it to leave consume(), the ring
+       buffer would hand out the same record again for ever, and one file
+       name could silence EDR and command monitoring (found 2026-12-30). */
+    try {
+      edr::Record r;
+      if (edr::decode(data, size, r)) handle(r, wall_ms, sink);
+    } catch (const std::exception& ex) {
+      if (bad_records_++ % 1000 == 0) log::warn("edr: a record was skipped: ", ex.what());
+    }
   });
 }
 
@@ -381,6 +390,7 @@ void EdrCollector::publish(Sink& sink) {
             {"probes", std::move(probes)},
             {"drops", probe_ ? probe_->drops() : 0},
             {"suppressed", suppressed_total_},
+            {"skipped", bad_records_},
             {"learn_items", learner_.size()},
             {"learn_overflow", learner_.overflow()},
             {"maintenance", {{"kernel", probe_ && maint_ok_}, {"tools", maint::registry().tools().size()}}}};
@@ -670,7 +680,7 @@ void EdrCollector::handle(const edr::Record& r, std::int64_t wall_ms, Sink& sink
       return;
     }
     case edr::Kind::File: {
-      const auto wc = edr::classify(r.path);
+      const auto wc = edr::classify(r);
       if (wc.kind.empty()) return;
       const Proc* p = proc(r.pid, wall_ms);
       const std::string path = p ? p->path : "[" + r.comm + "]";
@@ -681,7 +691,14 @@ void EdrCollector::handle(const edr::Record& r, std::int64_t wall_ms, Sink& sink
       } else {
         it = {"file", {{"path", path}, {"target", wc.target}}};
       }
-      observe(it, {{"file", printable(r.path, edr::kMaxPattern)}}, r.pid, r.uid, {}, wall_ms, sink, m);
+      json extra = {{"file", printable(r.path, edr::kMaxPattern)}, {"op", r.op}};
+      if (r.setid || r.op == "mode") {
+        char mode[8];
+        (void)std::snprintf(mode, sizeof(mode), "%04o", r.mode & 07777u);
+        extra["mode"] = mode;
+        if (r.op == "mode") extra["owner"] = user(r.owner);
+      }
+      observe(it, extra, r.pid, r.uid, {}, wall_ms, sink, m);
       return;
     }
     case edr::Kind::Dns:

@@ -1777,7 +1777,14 @@ void MemfCollector::tick(std::int64_t wall_ms, Sink& sink) {
 void MemfCollector::on_readable(std::int64_t wall_ms, Sink& sink) {
   if (probe_) {
     probe_->heartbeat();
-    probe_->consume([&](const void* data, std::size_t size) { handle_record(data, size, wall_ms, sink); });
+    probe_->consume([&](const void* data, std::size_t size) {
+      /* As in edr.cpp: an error must not make the ring stand still. */
+      try {
+        handle_record(data, size, wall_ms, sink);
+      } catch (const std::exception& ex) {
+        if (bad_records_++ % 1000 == 0) log::warn("memforensics: a record was skipped: ", ex.what());
+      }
+    });
     return;
   }
   if (sk_.mcast < 0) return;

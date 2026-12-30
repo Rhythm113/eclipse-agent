@@ -26,6 +26,7 @@
 #define EDR_EV_FILE 5
 #define EDR_EV_DNS 6
 #define EDR_EV_EXIT 7
+#define EDR_EV_CHANGE 8
 
 /* Bits of edr_cfg.kinds: which probes report. */
 #define EDR_KIND_EXEC 0x1
@@ -106,8 +107,38 @@ struct edr_net {
 struct edr_file {
   struct edr_head h;
   __u32 flags; /* the file's f_mode */
-  __u32 pad;
+  __u32 mode;  /* the file's i_mode; setuid files are sent from any path */
   char path[EDR_PATH_MAX];
+};
+
+/*
+ * A file changed without being opened for writing (change.bpf.h, Phase
+ * 27g). names holds the path from the file up to the root of the process,
+ * each name ended by a NUL: "job", "cron.d", "etc".
+ */
+#define EDR_NAMES_MAX 512 /* a power of two */
+#define EDR_WALK_MAX 32   /* names and mount points on the way up */
+
+#define EDR_OP_RENAME 1
+#define EDR_OP_LINK 2
+#define EDR_OP_SYMLINK 3
+#define EDR_OP_MODE 4
+
+#define EDR_CHG_ANYWHERE 0x1 /* sent whatever the path */
+#define EDR_CHG_SETID 0x2    /* mode: the file gained setuid or setgid */
+#define EDR_CHG_HOLDS 0x4    /* a folder or symbolic link: more may lie below */
+#define EDR_CHG_SOURCE 0x8   /* link: names is the old name, the new one is elsewhere */
+#define EDR_CHG_PARTIAL 0x10 /* names stops before the root */
+
+struct edr_change {
+  struct edr_head h;
+  __u32 op;    /* EDR_OP_* */
+  __u32 mode;  /* mode: the new permission bits */
+  __u32 owner; /* mode: the file's user id */
+  __u32 flags; /* EDR_CHG_* */
+  __u32 len;   /* bytes of names used */
+  __u32 pad;
+  char names[EDR_NAMES_MAX];
 };
 
 /* A DNS query sent over UDP or TCP to port 53. */

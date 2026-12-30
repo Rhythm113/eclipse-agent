@@ -24,6 +24,11 @@
  * the rest but attached only while the kinds include EDR_KIND_DNS, so a
  * host with DNS logging off pays nothing for them on its sends.
  *
+ * The rename, link, symlink and mode probes (bpf/change.bpf.h, Phase 27g) are two
+ * programs each: the first notes the change, the second sends it once the
+ * kernel has allowed or made it. They attach together or not at all. As kprobes
+ * they also work where the file probe cannot.
+ *
  * In the bpf child (bpf_env.hpp, PLAN 14.23.2) the probe does not read its
  * ring buffer: ring_fd() goes to the broker's reader. The agent pid in
  * the config map is the broker's, and the downgraded BTF is written to
@@ -111,6 +116,15 @@ struct ProgName {
 constexpr ProgName kProgs[] = {
     {"edr_exec", "exec"},     {"edr_sock_state", "connect_listen"}, {"edr_accept", "accept"},
     {"edr_file_open", "file"}, {"edr_exit", "exit"}};
+struct PairName {
+  const char* confirm; /* sends the record */
+  const char* note;    /* sees the change first */
+  const char* probe;
+};
+constexpr PairName kChangeProgs[] = {{"chg_inode_rename", "chg_path_rename", "rename"},
+                                     {"chg_inode_link", "chg_path_link", "link"},
+                                     {"chg_inode_symlink", "chg_path_symlink", "symlink"},
+                                     {"chg_mode_done", "chg_path_chmod", "mode"}};
 constexpr ProgName kMaintProgs[] = {{"mt_check", "maint"}, {"mt_exit", "maint_exit"}};
 constexpr ProgName kDnsProgs[] = {{"edr_dns_udp", "dns_udp"}, {"edr_dns_udp6", "dns_udp6"}, {"edr_dns_tcp", "dns_tcp"}};
 
@@ -133,11 +147,25 @@ class BpfProbe final : public Probe {
     if (kOldLibbpf && !old_libbpf_btf(base, reason)) return false;
 
     /* Load attempts: everything, then without the programs older kernels
-       refuse most often, each with and without the DNS programs. */
+       refuse most often, each with and without the DNS programs. A program
+       that loaded before 27g must never be lost to the change programs. */
     std::vector<std::vector<std::string>> attempts;
     const std::vector<std::string> dns{"edr_dns_udp", "edr_dns_udp6", "edr_dns_tcp"};
     std::vector<std::vector<std::string>> plan;
-    for (const auto& more : std::vector<std::vector<std::string>>{{}, {"edr_file_open"}, {"edr_file_open", "edr_accept"}}) {
+    std::vector<std::string> change;
+    for (const auto& c : kChangeProgs) {
+      change.emplace_back(c.confirm);
+      change.emplace_back(c.note);
+    }
+    auto and_change = [&](std::vector<std::string> v) {
+      v.insert(v.end(), change.begin(), change.end());
+      return v;
+    };
+    for (const auto& more : std::vector<std::vector<std::string>>{{},
+                                                                  change,
+                                                                  {"edr_file_open"},
+                                                                  and_change({"edr_file_open"}),
+                                                                  and_change({"edr_file_open", "edr_accept"})}) {
       plan.push_back(more);
       auto with = more;
       with.insert(with.end(), dns.begin(), dns.end());
@@ -186,6 +214,7 @@ class BpfProbe final : public Probe {
       reason = "no eBPF probe could be attached";
       return false;
     }
+    for (const auto& c : kChangeProgs) attach_change(c);
     /* Without these the records are the same, with no tag (Phase 27a). */
     for (const auto& pn : kMaintProgs) (void)attach_one(pn);
 
@@ -308,6 +337,22 @@ class BpfProbe final : public Probe {
     log::info("edr: libbpf ", libbpf_name(), " cannot read this kernel's BTF; using a downgraded copy (",
               d.type_tags, " type tags, ", d.decl_tags, " decl tags, ", d.enum64s, " 64-bit enums), file probe off");
     return true;
+  }
+
+  /* A pair of change programs, listed as one probe. */
+  void attach_change(const PairName& c) {
+    const std::size_t before = links_.size();
+    if (!attach_one({c.confirm, c.probe})) return;
+    if (attach_one({c.note, c.probe})) {
+      probes_.pop_back();
+      return;
+    }
+    /* Without the note nothing would be sent: keep the error, drop both. */
+    probes_.erase(probes_.end() - 2);
+    while (links_.size() > before) {
+      bpf_link__destroy(links_.back());
+      links_.pop_back();
+    }
   }
 
   /* Attaches one program and lists its state in probes_. */

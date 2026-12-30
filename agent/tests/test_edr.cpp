@@ -9,15 +9,25 @@
  * eBPF or root is needed.
  */
 
+#include <fcntl.h>
+#include <grp.h>
+#include <sched.h>
+#include <sys/mount.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "check.hpp"
@@ -30,6 +40,15 @@
 using namespace eclipse;
 using namespace eclipse::collectors;
 using nlohmann::json;
+
+/* glibc before 2.28 has no name for it (the universal toolchain). */
+#ifndef SYS_renameat2
+#if defined(__x86_64__)
+#define SYS_renameat2 316
+#else
+#define SYS_renameat2 276
+#endif
+#endif
 
 namespace {
 
@@ -202,6 +221,166 @@ TEST_CASE("edr decode network and file records") {
   edr_head h{};
   h.type = 77;
   CHECK(!edr::decode(&h, sizeof(h), r));
+}
+
+namespace {
+
+/* A change record as the kernel fills it: names from the file up. */
+edr_change change(std::uint32_t op, const std::vector<std::string>& up, std::uint32_t flags = 0) {
+  edr_change c{};
+  c.h.type = EDR_EV_CHANGE;
+  c.h.pid = 42;
+  c.op = op;
+  c.flags = flags;
+  std::string s;
+  for (const auto& n : up) s += n + '\0';
+  std::memcpy(c.names, s.data(), std::min(s.size(), sizeof(c.names)));
+  c.len = static_cast<std::uint32_t>(s.size());
+  return c;
+}
+
+}
+
+TEST_CASE("edr decode change records") {
+  edr::Record r;
+  auto c = change(EDR_OP_RENAME, {"job", "cron.d", "etc"});
+  CHECK(edr::decode(&c, sizeof(c), r));
+  CHECK(r.kind == edr::Kind::File);
+  CHECK_EQ(r.path, std::string("/etc/cron.d/job"));
+  CHECK_EQ(r.op, std::string("rename"));
+  CHECK(!r.setid && !r.holds && !r.source);
+
+  c = change(EDR_OP_LINK, {"crontab", "etc"}, EDR_CHG_SOURCE);
+  CHECK(edr::decode(&c, sizeof(c), r));
+  CHECK_EQ(r.op, std::string("link"));
+  CHECK(r.source);
+  c = change(EDR_OP_SYMLINK, {".ssh", "root"}, EDR_CHG_HOLDS);
+  CHECK(edr::decode(&c, sizeof(c), r));
+  CHECK_EQ(r.op, std::string("symlink"));
+  CHECK(r.holds);
+  c = change(EDR_OP_MODE, {"x", "tmp"}, EDR_CHG_SETID | EDR_CHG_ANYWHERE);
+  c.mode = 0104755;
+  c.owner = 33;
+  CHECK(edr::decode(&c, sizeof(c), r));
+  CHECK_EQ(r.op, std::string("mode"));
+  CHECK_EQ(r.mode, 04755u);
+  CHECK_EQ(r.owner, 33u);
+  CHECK(r.setid);
+  /* The walk ended early: the path must not look complete. */
+  c.flags |= EDR_CHG_PARTIAL;
+  CHECK(edr::decode(&c, sizeof(c), r));
+  CHECK_EQ(r.path, std::string("/.../tmp/x"));
+
+  /* What the kernel never sends is refused, not repaired. */
+  c = change(9, {"job"});
+  CHECK(!edr::decode(&c, sizeof(c), r));
+  c = change(EDR_OP_RENAME, {"job", "", "etc"});
+  CHECK(!edr::decode(&c, sizeof(c), r));
+  c = change(EDR_OP_RENAME, {"a/b", "etc"});
+  CHECK(!edr::decode(&c, sizeof(c), r));
+  c = change(EDR_OP_RENAME, {});
+  CHECK(!edr::decode(&c, sizeof(c), r));
+  c = change(EDR_OP_RENAME, {"job", "etc"});
+  c.len -= 1; /* the last NUL is outside */
+  CHECK(!edr::decode(&c, sizeof(c), r));
+  c = change(EDR_OP_RENAME, {std::string(255, 'n'), std::string(255, 'm')});
+  CHECK_EQ(c.len, 512u);
+  CHECK(edr::decode(&c, sizeof(c), r));
+  CHECK_EQ(r.path.size(), 512u);
+  c.len = 100000; /* cut to the buffer, not trusted */
+  CHECK(edr::decode(&c, sizeof(c), r));
+  CHECK(!edr::decode(&c, sizeof(c) - 1, r));
+
+  /* A file opened for writing tells its mode too. */
+  edr_file f{};
+  f.h.type = EDR_EV_FILE;
+  std::strcpy(f.path, "/var/tmp/x");
+  f.mode = 0104755;
+  CHECK(edr::decode(&f, sizeof(f), r));
+  CHECK_EQ(r.op, std::string("write"));
+  CHECK(r.setid);
+  f.mode = 0102745; /* setgid without group execute does nothing */
+  CHECK(edr::decode(&f, sizeof(f), r));
+  CHECK(!r.setid);
+  f.mode = 0102755;
+  CHECK(edr::decode(&f, sizeof(f), r));
+  CHECK(r.setid);
+}
+
+TEST_CASE("edr classify changes") {
+  auto rec = [](const char* op, const char* path, bool holds = false, bool source = false, bool setid = false) {
+    edr::Record r;
+    r.kind = edr::Kind::File;
+    r.op = op;
+    r.path = path;
+    r.holds = holds;
+    r.source = source;
+    r.setid = setid;
+    return edr::classify(r);
+  };
+  /* The same answer as for a write, so a learned profile keeps fitting. */
+  CHECK_EQ(rec("rename", "/etc/cron.d/job").what, std::string("cron"));
+  CHECK_EQ(rec("rename", "/etc/cron.d/job.dpkg-new").target, std::string("/etc/cron.d/job"));
+  CHECK_EQ(rec("link", "/etc/systemd/system/x.service").what, std::string("service"));
+  CHECK_EQ(rec("symlink", "/etc/systemd/system/multi-user.target.wants/x.service", true).what, std::string("service"));
+  CHECK_EQ(rec("mode", "/etc/shadow").what, std::string("account"));
+  CHECK_EQ(rec("rename", "/etc/hosts").kind, std::string("file"));
+  CHECK(rec("rename", "/home/bob/notes.txt").kind.empty());
+
+  /* A folder or a symbolic link counts as what it may hold. */
+  auto h = rec("rename", "/root/.ssh", true);
+  CHECK_EQ(h.kind, std::string("persist"));
+  CHECK_EQ(h.what, std::string("ssh_key"));
+  CHECK_EQ(h.target, std::string("/root/.ssh"));
+  CHECK_EQ(rec("symlink", "/home/bob/.ssh", true).what, std::string("ssh_key"));
+  CHECK_EQ(rec("rename", "/home/bob/.config", true).what, std::string("service"));
+  CHECK_EQ(rec("rename", "/etc/cron.d", true).what, std::string("cron"));
+  CHECK_EQ(rec("rename", "/var/spool/cron", true).what, std::string("cron"));
+  CHECK_EQ(rec("symlink", "/etc/systemd/system", true).what, std::string("service"));
+  CHECK_EQ(rec("symlink", "/etc/alternatives/vi", true).kind, std::string("file"));
+  CHECK(rec("rename", "/home/bob/project", true).kind.empty());
+  /* The folders above those places. */
+  CHECK_EQ(rec("rename", "/var/spool", true).what, std::string("cron"));
+  CHECK_EQ(rec("symlink", "/var", true).what, std::string("cron"));
+  CHECK_EQ(rec("rename", "/etc/systemd", true).what, std::string("service"));
+  CHECK_EQ(rec("rename", "/home/bob", true).what, std::string("startup"));
+  CHECK_EQ(rec("symlink", "/root", true).what, std::string("startup"));
+
+  /* Made-up names of a moment, apart from the real one. */
+  CHECK_EQ(rec("mode", "/srv/copy/usr/bin/.sudo.Ab12Cd", false, false, true).target,
+           std::string("/srv/copy/usr/bin/.sudo.*"));
+  CHECK_EQ(rec("symlink", "/etc/systemd/system/CuX3f9aZ", true).target, std::string("/etc/systemd/system/Cu*"));
+  CHECK_EQ(rec("symlink", "/etc/systemd/system/.#cron.service0123456789abcdef", true).target,
+           std::string("/etc/systemd/system/cron.service*"));
+  CHECK_EQ(rec("rename", "/etc/cron.d/.my.backup").target, std::string("/etc/cron.d/.my.backup"));
+  CHECK_EQ(rec("write", "/etc/cron.d/CuX3f9aZ").target, std::string("/etc/cron.d/CuX3f9aZ"));
+
+  /* Names that are not UTF-8 still give a target JSON can hold. */
+  CHECK_EQ(rec("write", "/home/bob/.ssh/authorized_keys\xff").target, std::string("/home/bob/.ssh/authorized_keys?"));
+  CHECK_EQ(rec("mode", "/tmp/\xc3\x28", false, false, true).target, std::string("/tmp/?("));
+  CHECK_EQ(rec("mode", "/tmp/\xc3\xa9", false, false, true).target, std::string("/tmp/\xc3\xa9"));
+  /* A plain file with such a name holds nothing. */
+  CHECK(rec("rename", "/root/.ssh").kind.empty());
+
+  /* A second name for a watched file. */
+  CHECK_EQ(rec("link", "/etc/crontab", false, true).what, std::string("cron"));
+  CHECK(rec("link", "/etc/hosts", false, true).kind.empty());
+
+  /* Setuid counts anywhere. */
+  auto s = rec("mode", "/var/tmp/x", false, false, true);
+  CHECK_EQ(s.kind, std::string("persist"));
+  CHECK_EQ(s.what, std::string("setuid"));
+  CHECK_EQ(s.target, std::string("/var/tmp/x"));
+  CHECK_EQ(rec("mode", "/usr/bin/sudo.dpkg-new", false, false, true).target, std::string("/usr/bin/sudo"));
+
+  /* Image layers differ in every pull. */
+  CHECK_EQ(edr::setid_target("/var/lib/docker/overlay2/0f3a9c0d1e2f/diff/usr/bin/su"),
+           std::string("/var/lib/docker/overlay2/*/diff/usr/bin/su"));
+  CHECK_EQ(edr::setid_target("/var/lib/containerd/tmpmounts/containerd-mount3021459/usr/bin/su"),
+           std::string("/var/lib/containerd/tmpmounts/containerd-mount*/usr/bin/su"));
+  CHECK_EQ(edr::setid_target("/x/snapshots/12/fs/su"), std::string("/x/snapshots/*/fs/su"));
+  CHECK_EQ(edr::setid_target("/opt/php8.3/bin/su1234567"), std::string("/opt/php8.3/bin/su1234567"));
+  CHECK_EQ(edr::setid_target("/su"), std::string("/su"));
 }
 
 TEST_CASE("edr split_args bounds") {
@@ -697,6 +876,259 @@ TEST_CASE("edr collector learning and deviations") {
   CHECK_EQ(kinds, 0u);
   col.handle(exec_rec("/usr/bin/whoami", {"whoami"}), t1 + edr_limits::kDedupeMs + 10001, sink);
   CHECK(of_type(drain(sink).events, "edr.deviation.exec").empty());
+  std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("edr collector reports how a file was changed") {
+  const std::string dir = temp_dir();
+  auto control = std::make_shared<edr::Control>(dir + "/edr.json");
+  std::string err;
+  /* A profile learned before 27g: it lists writers, not ways to write. */
+  control->apply({{"profile", {{"version", 1}, {"persist", {{{"path", "*"}, {"target", "/etc/cron.d/known"}, {"what", "cron"}}}}}}}, err);
+  CHECK(err.empty());
+  std::uint32_t kinds = 0;
+  EdrCollector col(EdrOptions{}, control);
+  col.set_probe(std::make_unique<FakeProbe>(&kinds));
+  Sink sink;
+  const std::int64_t t0 = 1700000000000;
+  col.tick(t0, sink);
+  drain(sink);
+  auto rec = [](const std::string& op, const std::string& path) {
+    auto r = file_rec(path);
+    r.op = op;
+    return r;
+  };
+  col.handle(rec("rename", "/etc/cron.d/known"), t0 + 1, sink);
+  CHECK(drain(sink).events.empty());
+
+  col.handle(rec("rename", "/etc/cron.d/job"), t0 + 2, sink);
+  col.handle(rec("write", "/etc/cron.d/job"), t0 + 3, sink); /* the same item */
+  auto ev = of_type(drain(sink).events, "edr.deviation.persist");
+  CHECK_EQ(ev.size(), 1u);
+  if (!ev.empty()) {
+    CHECK_EQ(ev[0].fields["op"].get<std::string>(), std::string("rename"));
+    CHECK_EQ(ev[0].fields["what"].get<std::string>(), std::string("cron"));
+    CHECK(!ev[0].fields.contains("mode"));
+  }
+
+  auto s = rec("mode", "/var/tmp/x");
+  s.setid = true;
+  s.mode = 04755;
+  s.owner = 0;
+  col.handle(s, t0 + 4, sink);
+  ev = of_type(drain(sink).events, "edr.deviation.persist");
+  CHECK_EQ(ev.size(), 1u);
+  if (!ev.empty()) {
+    CHECK_EQ(ev[0].fields["what"].get<std::string>(), std::string("setuid"));
+    CHECK_EQ(ev[0].fields["mode"].get<std::string>(), std::string("4755"));
+    CHECK_EQ(ev[0].fields["owner"].get<std::string>(), std::string("root"));
+    CHECK(ev[0].raw.find("setuid file /var/tmp/x made or changed by ") == 0);
+  }
+  std::filesystem::remove_all(dir);
+}
+
+/*
+ * The kernel's own answer, with ECLIPSE_MEMF_KERNEL=1 as root: real
+ * renames, links and mode changes below /etc (names of this test only) and
+ * /var/tmp, by a child, read back from the ring buffer.
+ */
+TEST_CASE("edr kernel change probes") {
+  const char* on = std::getenv("ECLIPSE_MEMF_KERNEL");
+  if (!on || std::string(on) != "1" || ::getuid() != 0) return;
+  std::string reason;
+  auto p = edr::Probe::open_local(reason);
+  if (!p) {
+    std::fprintf(stderr, "  edr kernel: skipped: %s\n", reason.c_str());
+    return;
+  }
+  for (const auto& s : p->probes()) {
+    if (s.name == "rename" || s.name == "link" || s.name == "symlink" || s.name == "mode") {
+      if (!s.attached) std::fprintf(stderr, "  %s: %s\n", s.name.c_str(), s.error.c_str());
+      CHECK(s.attached);
+    }
+  }
+  namespace fs = std::filesystem;
+  const std::string id = "eclipse-27g-" + std::to_string(::getpid());
+  const std::string out = "/var/tmp/" + id, etc = "/etc/" + id, deep = etc + "/a/b/c";
+  std::error_code ec;
+  fs::create_directories(out + "/dir", ec);
+  fs::create_directories(deep, ec);
+  ::chmod(out.c_str(), 0755);
+  ::chmod(etc.c_str(), 0755);
+  auto touch = [](const std::string& f, mode_t m = 0644) {
+    const int fd = ::open(f.c_str(), O_CREAT | O_WRONLY | O_CLOEXEC, m);
+    if (fd >= 0) ::close(fd);
+  };
+  for (const char* n : {"/r", "/l", "/x1", "/m", "/g", "/u", "/plain"}) touch(out + n);
+  for (const char* n : {"/x2", "/w", "/src", "/keep"}) touch(etc + n);
+  CHECK_EQ(::chown((out + "/u").c_str(), 65534, 65534), 0);
+  /* Another file system below the watched folder, and a root of its own. */
+  fs::create_directories(etc + "/mnt", ec);
+  const bool mounted = ::mount("tmpfs", (etc + "/mnt").c_str(), "tmpfs", 0, "size=64k") == 0;
+  if (mounted) touch(etc + "/mnt/a");
+  fs::create_directories(out + "/jail/etc", ec);
+  for (const char* n : {"/jail/a", "/jail/b", "/nosetgid"}) touch(out + n);
+  CHECK_EQ(::chown((out + "/nosetgid").c_str(), 65534, 0), 0);
+  CHECK_EQ(::symlink("/nowhere", (out + "/sym").c_str()), 0);
+  const std::string home = "/root/" + id;
+  fs::create_directories(home, ec);
+
+  CHECK(p->set_kinds(EDR_KIND_FILE));
+  /* The probes leave this process out, so a child makes the changes. */
+  const pid_t kid = ::fork();
+  if (kid == 0) {
+    int bad = 0;
+    auto must = [&](int rc) { bad += rc != 0 ? 1 : 0; };
+    must(::rename((out + "/r").c_str(), (etc + "/r").c_str()));
+    must(::link((out + "/l").c_str(), (etc + "/l").c_str()));
+    must(::symlink("/nowhere", (deep + "/s").c_str()));
+    must(::rename((out + "/dir").c_str(), (etc + "/dir").c_str()));
+    must(static_cast<int>(::syscall(SYS_renameat2, AT_FDCWD, (out + "/x1").c_str(), AT_FDCWD, (etc + "/x2").c_str(), 2)));
+    must(::link((etc + "/src").c_str(), (out + "/out").c_str()));
+    must(::chmod((out + "/m").c_str(), 04755));
+    must(::chmod((out + "/g").c_str(), 02755));
+    must(::chmod((etc + "/w").c_str(), 0666));
+    must(::chmod((etc + "/keep").c_str(), 0600));  /* nothing gained */
+    must(::chmod((out + "/plain").c_str(), 0666)); /* not a watched place */
+    touch(out + "/born", 04755);                   /* created with the bit */
+    touch(out + "/born", 04755);
+    if (mounted) must(::rename((etc + "/mnt/a").c_str(), (etc + "/mnt/b").c_str()));
+    const pid_t jailed = ::fork();
+    if (jailed == 0) {
+      /* The second root is the watched folder itself. */
+      const int from = ::open((out + "/jail").c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+      const int top = ::open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+      if (::chroot((out + "/jail").c_str()) != 0 || ::chdir("/") != 0) ::_exit(1);
+      if (::rename("/a", "/etc/jailed") != 0) ::_exit(1);
+      if (::fchdir(top) != 0 || ::chroot(etc.c_str() + 1) != 0) ::_exit(1);
+      ::_exit(::renameat(from, "b", AT_FDCWD, "/hidden") == 0 ? 0 : 1);
+    }
+    int js = 0;
+    must(::waitpid(jailed, &js, 0) == jailed && WIFEXITED(js) && WEXITSTATUS(js) == 0 ? 0 : 1);
+    must(::link((etc + "/src").c_str(), (home + "/copy").c_str()));
+    must(::linkat(AT_FDCWD, (out + "/sym").c_str(), AT_FDCWD, (etc + "/sym").c_str(), 0));
+    /* Refused by the kernel: an ordinary user, also as root of a user
+       namespace of its own, where it has every capability. */
+    const pid_t boxed = ::fork();
+    if (boxed == 0) {
+      if (::setgid(65534) != 0 || ::setuid(65534) != 0) ::_exit(1);
+      (void)::unshare(CLONE_NEWUSER);
+      ::_exit(::chmod((out + "/plain").c_str(), 04755) == 0 ? 1 : 0);
+    }
+    must(::waitpid(boxed, &js, 0) == boxed && WIFEXITED(js) && WEXITSTATUS(js) == 0 ? 0 : 1);
+    if (::setgroups(0, nullptr) != 0) ::_exit(101);
+    if (::setgid(65534) != 0 || ::setuid(65534) != 0) ::_exit(100);
+    bad += ::rename((out + "/plain").c_str(), (etc + "/denied-r").c_str()) == 0 ? 1 : 0;
+    bad += ::link((out + "/u").c_str(), (etc + "/denied-l").c_str()) == 0 ? 1 : 0;
+    bad += ::symlink("/x", (etc + "/denied-s").c_str()) == 0 ? 1 : 0;
+    bad += ::chmod((out + "/plain").c_str(), 04755) == 0 ? 1 : 0;
+    must(::chmod((out + "/u").c_str(), 04755)); /* the user's own file */
+    /* Not a member of its group: the kernel drops the bit and says nothing. */
+    must(::chmod((out + "/nosetgid").c_str(), 02755));
+    ::_exit(bad);
+  }
+  int st = 0;
+  CHECK(::waitpid(kid, &st, 0) == kid);
+  CHECK(WIFEXITED(st));
+  CHECK_EQ(WEXITSTATUS(st), 0);
+
+  std::vector<edr::Record> got;
+  for (int i = 0; i < 20; ++i) {
+    p->consume([&](const void* d, std::size_t n) {
+      edr::Record r;
+      if (edr::decode(d, n, r) && r.kind == edr::Kind::File &&
+          (r.pid == static_cast<std::uint32_t>(kid) || r.ppid == static_cast<std::uint32_t>(kid)))
+        got.push_back(r);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  auto find = [&](const std::string& op, const std::string& path) -> const edr::Record* {
+    for (const auto& r : got) {
+      if (r.op == op && r.path == path) return &r;
+    }
+    std::fprintf(stderr, "  missing: %s %s\n", op.c_str(), path.c_str());
+    return nullptr;
+  };
+  CHECK(find("rename", etc + "/r") != nullptr);
+  CHECK(find("link", etc + "/l") != nullptr);
+  const auto* s = find("symlink", deep + "/s");
+  CHECK(s != nullptr && s->holds);
+  const auto* d = find("rename", etc + "/dir");
+  CHECK(d != nullptr && d->holds);
+  /* Exchanged: the watched name now holds the other file; the outer one is
+     of no interest. */
+  CHECK(find("rename", etc + "/x2") != nullptr);
+  const auto* src = find("link", etc + "/src");
+  CHECK(src != nullptr && src->source);
+  CHECK_EQ(std::count_if(got.begin(), got.end(),
+                         [&](const edr::Record& r) { return r.op == "link" && r.path == etc + "/src" && r.source; }),
+           2);
+  CHECK(find("link", home + "/copy") != nullptr);
+  const auto* sym = find("link", etc + "/sym");
+  CHECK(sym != nullptr && sym->holds);
+  const auto* m = find("mode", out + "/m");
+  CHECK(m != nullptr && m->setid && m->mode == 04755u && m->owner == 0u);
+  const auto* g = find("mode", out + "/g");
+  CHECK(g != nullptr && g->setid);
+  const auto* w = find("mode", etc + "/w");
+  CHECK(w != nullptr && !w->setid && w->mode == 0666u);
+  const auto* u = find("mode", out + "/u");
+  CHECK(u != nullptr && u->setid && u->owner == 65534u && u->uid == 65534u);
+  if (mounted) CHECK(find("rename", etc + "/mnt/b") != nullptr);
+  /* The path as the process sees it, like the one of a write. */
+  CHECK(find("rename", "/etc/jailed") != nullptr);
+  /* A root of its own does not hide a watched place of the host. */
+  CHECK(find("rename", etc + "/hidden") != nullptr);
+  bool file_on = false;
+  for (const auto& x : p->probes()) file_on = file_on || (x.name == "file" && x.attached);
+  if (file_on) {
+    const auto* b = find("write", out + "/born");
+    CHECK(b != nullptr && b->setid);
+  }
+  /* Nothing refused, nothing twice. Writes are apart: overlayfs opens the
+     file of its lower layer too. */
+  std::size_t changes = 0;
+  for (const auto& r : got) {
+    if (r.op == "write") CHECK_EQ(r.path, out + "/born");
+    else ++changes;
+  }
+  const std::size_t want = mounted ? 16 : 15;
+  if (changes != want) {
+    for (const auto& r : got) std::fprintf(stderr, "  got: %s %s\n", r.op.c_str(), r.path.c_str());
+  }
+  CHECK_EQ(changes, want);
+  p->set_kinds(0);
+  if (mounted) ::umount((etc + "/mnt").c_str());
+  fs::remove_all(etc, ec);
+  fs::remove_all(out, ec);
+  fs::remove_all(home, ec);
+}
+
+TEST_CASE("edr collector survives a file name that is not text") {
+  const std::string dir = temp_dir();
+  auto control = std::make_shared<edr::Control>(dir + "/edr.json");
+  std::string err;
+  control->apply({{"learning", true}, {"profile", {{"version", 1}}}}, err);
+  CHECK(err.empty());
+  std::uint32_t kinds = 0;
+  EdrOptions opt;
+  EdrCollector col(opt, control);
+  col.set_probe(std::make_unique<FakeProbe>(&kinds));
+  Sink sink;
+  const std::int64_t t0 = 1700000000000;
+  col.tick(t0, sink);
+  drain(sink);
+  edr::Record r;
+  r.kind = edr::Kind::File;
+  r.op = "mode";
+  r.path = "/tmp/\xff\xfe";
+  r.setid = true;
+  r.mode = 04755;
+  r.comm = "chmod";
+  col.handle(r, t0 + 10, sink);
+  auto ev = of_type(drain(sink).events, "edr.deviation.persist");
+  CHECK_EQ(ev.size(), 1u);
+  if (!ev.empty()) CHECK_EQ(ev[0].fields["target"].get<std::string>(), std::string("/tmp/??"));
   std::filesystem::remove_all(dir);
 }
 

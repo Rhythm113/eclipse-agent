@@ -55,6 +55,13 @@ struct Record {
   std::uint64_t ts_ns = 0;
   std::string comm;
   std::string path;              /* exec: file given to execve; file: written path */
+  /* file: how it was changed (Phase 27g) */
+  std::string op;                /* write, rename, link, symlink, mode */
+  std::uint32_t mode = 0;        /* write, mode: the permission bits */
+  std::uint32_t owner = 0;       /* mode: the file's user id */
+  bool setid = false;            /* it is, or became, setuid or setgid */
+  bool holds = false;            /* a folder or symbolic link */
+  bool source = false;           /* link: path is the old name, the new one is elsewhere */
   std::vector<std::string> argv; /* exec only */
   int family = 0;                /* 4 or 6, network only */
   std::string laddr, raddr;      /* text form, network only */
@@ -100,10 +107,22 @@ std::string mask_text(std::string_view text, std::size_t max);
    package upgrade does not produce thousands of items. */
 struct WriteClass {
   std::string kind;   /* "", "file" or "persist" */
-  std::string what;   /* persist: service, timer, cron, startup, preload, ssh_key, account */
+  std::string what;   /* persist: service, timer, cron, startup, preload, ssh_key, account, setuid */
   std::string target; /* identity target */
 };
 WriteClass classify(std::string_view path);
+
+/* The same for a whole record. A file that is or became setuid is
+   "persist" with what "setuid", on any path. A folder or symbolic link that
+   takes the place of one classify() looks into (/root/.ssh,
+   /etc/cron.d) counts as what it may hold. A hard link that leads out of
+   a watched place (source) is kept only for persistence. */
+WriteClass classify(const Record& r);
+
+/* The path of a setuid file with the parts that differ each time a
+   container runtime unpacks an image (long hex or numbered folders)
+   replaced by "*". */
+std::string setid_target(std::string_view path);
 
 /* Drops editor and package manager suffixes (.dpkg-new, +, -, ~, ...)
    from a written path so the real file is named. */

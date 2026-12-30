@@ -25,7 +25,7 @@
 namespace eclipse::edr {
 
 struct ProbeState {
-  std::string name;  /* exec, connect_listen, accept, file, exit, maint, maint_exit; dns_udp, dns_udp6, dns_tcp */
+  std::string name;  /* exec, connect_listen, accept, file, exit, rename, link, symlink, mode, maint, maint_exit; dns_udp, dns_udp6, dns_tcp */
   bool attached = false;
   std::string error; /* why it is not attached */
 };

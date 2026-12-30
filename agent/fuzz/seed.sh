@@ -138,6 +138,9 @@ dnsq 0 '\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x01\x04mail\x07example\x03o
 dnsq 0 '\x12\x34\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00\x01a\x00\x00\x01\x00\x01\xc0\x0c\x00\x01' response
 dnsq 0 '\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x01a\xc0\x0c\x00\x10\x00\x01' pointer
 dnsq 2 'aabbcaabbcdddd' log
+# Phase 27g: a file change record (type 8), names from the file up to the root.
+{ sel 1; printf '\x08\0\0\0\x2a\0\0\0\x01\0\0\0\0\0\0\0'; head -c 32 /dev/zero
+  printf '\x01\0\0\0\xed\x09\0\0\0\0\0\0\x04\0\0\0\x10\0\0\0\0\0\0\0job\0cron.d\0etc\0'; head -c 496 /dev/zero; } | seed fuzz_dns change
 
 vector() { sed -n "/$1 =/{n;p;}" "$here/../tests/esc_vectors.hpp" | tr -dc '0-9a-f'; }
 unhex() { printf '%b' "$(printf '%s' "$1" | sed 's/../\\x&/g')"; }
