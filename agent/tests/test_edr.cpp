@@ -1162,6 +1162,94 @@ TEST_CASE("edr collector caps deviations per minute") {
   std::filesystem::remove_all(dir);
 }
 
+TEST_CASE("edr collector keeps file and persistence changes apart") {
+  load::reset_for_tests();
+  const std::string dir = temp_dir();
+  auto control = std::make_shared<edr::Control>(dir + "/edr.json");
+  std::string err;
+  control->apply({{"profile", {{"version", 1}}}}, err);
+  CHECK(err.empty());
+  std::uint32_t kinds = 0;
+  EdrOptions opt;
+  opt.alerts_per_minute = 9;
+  EdrCollector col(opt, control);
+  col.set_probe(std::make_unique<FakeProbe>(&kinds));
+  Sink sink;
+  const std::int64_t t0 = 1700000000000 - (1700000000000 % 60000);
+  col.tick(t0, sink);
+  drain(sink);
+  auto change = [&](const std::string& path, std::uint32_t uid, bool setid = false, std::uint32_t tool = 0,
+                    bool container = false) {
+    auto r = file_rec(path);
+    r.container = container;
+    r.uid = uid;
+    r.setid = setid;
+    r.maint_tool = tool;
+    r.maint_pid = tool ? r.pid : 0;
+    col.handle(r, t0 + 100, sink);
+  };
+  auto count = [&] { return of_type(drain(sink).events, "edr.deviation.persist").size(); };
+
+  /* Programs, then the changes of others: ids without an account share. */
+  for (int i = 0; i < 30; ++i) col.handle(exec_rec("/usr/bin/p" + std::to_string(i), {"p"}), t0 + 10, sink);
+  for (int i = 0; i < 20; ++i) change("/var/tmp/s" + std::to_string(i), 1, true);
+  CHECK_EQ(count(), 3u);
+  for (std::uint32_t i = 0; i < 20; ++i) change("/var/tmp/u" + std::to_string(i), 3000000000u + i, true);
+  CHECK_EQ(count(), 3u);
+  /* The same user, another kind. */
+  change("/home/x/.ssh/authorized_keys", 1);
+  CHECK_EQ(count(), 1u);
+  /* A package upgrade, then root without one. */
+  for (int i = 0; i < 20; ++i) change("/etc/cron.d/m" + std::to_string(i), 0, false, 2);
+  CHECK_EQ(count(), 9u);
+  /* root of a container has the host's user id 0. */
+  for (int i = 0; i < 20; ++i) change("/etc/cron.d/c" + std::to_string(i), 0, false, 0, true);
+  CHECK_EQ(count(), 9u);
+  load::publish(3, false, "test");
+  change("/etc/cron.d/x", 0);
+  change("/etc/sudoers.d/x", 0);
+  change("/var/tmp/root-setuid", 0, true);
+  change("/etc/ssh/sshd_config", 0);
+  auto ev = drain(sink).events;
+  load::reset_for_tests();
+  CHECK_EQ(of_type(ev, "edr.deviation.persist").size(), 3u);
+  CHECK_EQ(of_type(ev, "edr.deviation.file").size(), 1u);
+  col.tick(t0 + 5000, sink);
+  CHECK(of_type(drain(sink).events, "edr.suppressed").empty());
+  /* The flood goes on: an event of the new minute comes before the tick. */
+  col.handle(exec_rec("/usr/bin/next", {"p"}), t0 + 60000, sink);
+  drain(sink);
+  col.tick(t0 + 60001, sink);
+  auto sup = of_type(drain(sink).events, "edr.suppressed");
+  CHECK_EQ(sup.size(), 1u);
+  if (!sup.empty()) {
+    CHECK_EQ(sup[0].fields["count"].get<int>(), 21 + 17 + 17 + 11 + 11);
+    CHECK_EQ(sup[0].fields["guarded"].get<int>(), 17 + 17 + 11 + 11);
+    CHECK_EQ(sup[0].fields["over"].size(), 4u);
+    CHECK_EQ(sup[0].severity, 6);
+  }
+
+  /* The same file: the first change does not hide one by another user, nor
+     one that makes it another user's. */
+  auto mode = [&](std::uint32_t uid, std::uint32_t owner) {
+    auto r = file_rec("/var/tmp/same");
+    r.op = "mode";
+    r.setid = true;
+    r.mode = 04755;
+    r.uid = uid;
+    r.owner = owner;
+    col.handle(r, t0 + 61000, sink);
+  };
+  mode(1, 1);
+  mode(1, 1);
+  CHECK_EQ(count(), 1u);
+  mode(0, 1);
+  CHECK_EQ(count(), 1u);
+  mode(0, 0);
+  CHECK_EQ(count(), 1u);
+  std::filesystem::remove_all(dir);
+}
+
 TEST_CASE("edr collector counts deduplicated connections and pauses learning under load") {
   load::reset_for_tests();
   const std::string dir = temp_dir();

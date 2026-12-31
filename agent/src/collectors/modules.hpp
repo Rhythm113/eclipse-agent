@@ -46,7 +46,8 @@ std::string taint_letters(std::uint64_t value);
 bool parse_audit_header(std::string_view msg, std::int64_t& ts_ms, std::uint64_t& serial, std::string_view& rest);
 
 /* key=value pairs; quoted values are unquoted and the hex encoding audit
-   uses for unsafe strings is decoded. */
+   uses for unsafe strings is decoded. Values are cut at 512 characters,
+   msg (the text of a user record) at 16384. */
 std::map<std::string, std::string> parse_audit_fields(std::string_view rest);
 
 /* Name of a module syscall (init_module, finit_module, delete_module) for

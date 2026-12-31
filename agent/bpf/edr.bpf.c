@@ -94,6 +94,10 @@ struct signal_struct {
  * loginuid and sessionid exist only on kernels built with audit syscall
  * support; bpf_core_field_exists checks before they are read.
  */
+struct pid {
+  unsigned int level;
+} PAI;
+
 struct task_struct {
   struct task_struct *real_parent;
   int tgid;
@@ -102,6 +106,7 @@ struct task_struct {
   struct mm_struct *mm;
   const struct cred *cred;
   struct signal_struct *signal;
+  struct pid *thread_pid;
   kuid_t___edr loginuid;
   unsigned int sessionid;
 } PAI;
@@ -306,6 +311,8 @@ static __always_inline void head(struct edr_head *h, __u32 type) {
   mt_tag(&tool, &root);
   h->maint_tool = tool;
   h->maint_pid = root;
+  h->container = bpf_core_field_exists(t->thread_pid) && BPF_CORE_READ(t, thread_pid, level) > 0;
+  h->pad = 0;
 }
 
 /*

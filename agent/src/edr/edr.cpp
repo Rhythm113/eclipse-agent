@@ -258,6 +258,7 @@ bool decode(const void* data, std::size_t size, Record& out) {
   out.comm = collectors::printable(cstr(h.comm, sizeof(h.comm)), EDR_COMM_MAX);
   out.maint_tool = h.maint_tool;
   out.maint_pid = h.maint_pid;
+  out.container = h.container != 0;
   switch (h.type) {
     case EDR_EV_EXEC: {
       if (size < sizeof(edr_exec)) return false;
@@ -365,7 +366,7 @@ std::vector<std::string> split_args(const char* buf, std::size_t len) {
   return out;
 }
 
-std::string mask_args(const std::vector<std::string>& argv) {
+std::string mask_args(const std::vector<std::string>& argv, std::size_t max) {
   std::string out;
   const std::string tool = argv.empty() ? std::string() : base_name(argv[0]);
   const bool short_p = mysql_like(tool);
@@ -395,9 +396,9 @@ std::string mask_args(const std::vector<std::string>& argv) {
     }
     if (!out.empty()) out.push_back(' ');
     out += a;
-    if (out.size() > kMaxArgsText) break;
+    if (out.size() > max) break;
   }
-  return collectors::printable(out, kMaxArgsText);
+  return collectors::printable(out, max);
 }
 
 std::string mask_text(std::string_view text, std::size_t max) {

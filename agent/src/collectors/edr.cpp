@@ -78,6 +78,9 @@ std::string key_text(const json& k, const char* name) {
   return {};
 }
 
+/* Deviations with a budget of their own, sent under load too. */
+bool is_guarded(const edr::Item& it) { return it.kind == "file" || it.kind == "persist"; }
+
 std::string host_port(const std::string& addr, const std::string& port) {
   if (addr.find(':') != std::string::npos) return "[" + addr + "]:" + port;
   return addr + ":" + port;
@@ -228,7 +231,7 @@ void EdrCollector::tick(std::int64_t wall_ms, Sink& sink) {
         (wall_ms - last_flush_ >= L::kLearnFlushMs || learner_.size() + L::kLearnBatch >= edr::kMaxLearnItems)) {
       flush_learner(wall_ms, sink);
     }
-    if (suppressed_ > 0 && wall_ms / 60000 != minute_) {
+    if (suppressed_ > 0 && wall_ms / 60000 != suppressed_from_) {
       Event e;
       e.ts = wall_ms;
       e.category = "edr";
@@ -236,7 +239,15 @@ void EdrCollector::tick(std::int64_t wall_ms, Sink& sink) {
       e.severity = 4;
       e.fields = {{"count", suppressed_}, {"limit_per_minute", opt_.alerts_per_minute}};
       e.raw = std::to_string(suppressed_) + " EDR deviations over the per-minute limit were not reported";
-      sink.event(std::move(e));
+      if (const std::uint64_t guarded = guarded_.over(); guarded > 0) {
+        e.severity = 6;
+        e.fields["guarded"] = guarded;
+        e.fields["over"] = guarded_.take_over();
+        e.raw += "; " + std::to_string(guarded) + " of them change files or persistence";
+        sink.keep_event(std::move(e));
+      } else {
+        sink.event(std::move(e));
+      }
       suppressed_ = 0;
     }
   }
@@ -446,7 +457,7 @@ void EdrCollector::check_accounts(std::int64_t wall_ms, Sink& sink) {
       for (const auto& a : added) list += (list.empty() ? "" : ", ") + a;
       e.raw += "; new account: " + list;
     }
-    sink.event(std::move(e));
+    sink.keep_event(std::move(e));
   }
   pending_.clear();
 }
@@ -658,7 +669,7 @@ void EdrCollector::handle(const edr::Record& r, std::int64_t wall_ms, Sink& sink
       /* D311: the broker's rate limit kept /proc from confirming the
          kernel's view; the path is the one the kernel event carried. */
       if (g_limited) extra["proc_info"] = "limited";
-      observe(it, extra, r.pid, r.uid, args, wall_ms, sink, m);
+      observe(it, extra, r, args, wall_ms, sink);
       return;
     }
     case edr::Kind::Connect:
@@ -676,7 +687,7 @@ void EdrCollector::handle(const edr::Record& r, std::int64_t wall_ms, Sink& sink
       }
       json extra = {{"laddr", r.laddr}, {"lport", r.lport}, {"raddr", r.raddr}, {"rport", r.rport}};
       if (r.kind != edr::Kind::Listen) extra["count"] = r.count;
-      observe(it, extra, r.pid, r.uid, {}, wall_ms, sink, m, r.count);
+      observe(it, extra, r, {}, wall_ms, sink);
       return;
     }
     case edr::Kind::File: {
@@ -698,7 +709,7 @@ void EdrCollector::handle(const edr::Record& r, std::int64_t wall_ms, Sink& sink
         extra["mode"] = mode;
         if (r.op == "mode") extra["owner"] = user(r.owner);
       }
-      observe(it, extra, r.pid, r.uid, {}, wall_ms, sink, m);
+      observe(it, extra, r, {}, wall_ms, sink);
       return;
     }
     case edr::Kind::Dns:
@@ -743,39 +754,64 @@ void EdrCollector::dns_query(const edr::Record& r, const std::string& who, std::
   for (auto& e : out) sink.event(std::move(e));
 }
 
-void EdrCollector::observe(const edr::Item& item, const json& extra, std::uint32_t pid, std::uint32_t uid,
-                           const std::string& sample, std::int64_t wall_ms, Sink& sink, const maint::Lineage& m,
-                           std::uint64_t count) {
+void EdrCollector::observe(const edr::Item& item, const json& extra, const edr::Record& r, const std::string& sample,
+                           std::int64_t wall_ms, Sink& sink) {
   if (settings_.learning) {
     /* At load level 2 and above learning pauses (D157): the sightings are
        counted as shed; deviations below still fire. */
     if (load::level() >= 2)
-      load::count_shed("edr_learn", count);
+      load::count_shed("edr_learn", r.count);
     else
-      learner_.add(item, wall_ms, item.kind == "exec" ? sample : std::string(), count);
+      learner_.add(item, wall_ms, item.kind == "exec" ? sample : std::string(), r.count);
   }
-  if (settings_.profile && settings_.profile->deviates(item)) deviation(item, extra, pid, uid, wall_ms, sink, m);
+  if (settings_.profile && settings_.profile->deviates(item)) deviation(item, extra, r, wall_ms, sink);
 }
 
-void EdrCollector::deviation(const edr::Item& item, const json& extra, std::uint32_t pid, std::uint32_t uid,
-                             std::int64_t wall_ms, Sink& sink, const maint::Lineage& m) {
-  /* The same item is news again outside maintenance, and below a package
-     manager that something else started (Phase 27a). */
-  json md = m.id != 0 ? maint::registry().describe(m, "kernel") : json();
-  std::string id = item.kind + "\n" + item.key.dump();
-  if (m.id != 0) id += "\nmaint " + (md.is_object() && md.contains("started_by") ? md["started_by"].dump() : std::string());
-  if (auto it = alerted_.find(id); it != alerted_.end() && wall_ms - it->second < L::kDedupeMs) return;
+bool EdrCollector::in_budget(const edr::Item& item, const edr::Record& r, std::int64_t wall_ms) {
   const std::int64_t minute = wall_ms / 60000;
   if (minute != minute_) {
     minute_ = minute;
     minute_count_ = 0;
   }
-  if (minute_count_ >= opt_.alerts_per_minute) {
+  bool ok = true;
+  if (is_guarded(item)) {
+    /* What fills a budget raises the alert it could hide, for the same user
+       (Phase 27h). A package upgrade raises none, and neither does a
+       container, whose root has the user id of the host's: both are apart. */
+    std::string key = item.kind == "file" ? item.kind : key_text(item.key, "what");
+    key += " by " + budget_user(r.uid, user(r.uid));
+    if (r.maint_tool != 0) key += " in a package upgrade";
+    if (r.container) key += " in a container";
+    ok = guarded_.take(key, r.uid == 0 ? opt_.alerts_per_minute : std::max(1, opt_.alerts_per_minute / 3), wall_ms);
+  } else {
+    ok = minute_count_ < opt_.alerts_per_minute;
+    if (ok) ++minute_count_;
+  }
+  if (!ok) {
+    if (suppressed_ == 0) suppressed_from_ = minute;
     ++suppressed_;
     ++suppressed_total_;
-    return;
   }
-  ++minute_count_;
+  return ok;
+}
+
+void EdrCollector::deviation(const edr::Item& item, const json& extra, const edr::Record& r, std::int64_t wall_ms,
+                             Sink& sink) {
+  const maint::Lineage m{r.maint_tool, r.maint_pid};
+  const bool guarded = is_guarded(item);
+  /* The same item is news again outside maintenance, and below a package
+     manager that something else started (Phase 27a). */
+  json md = m.id != 0 ? maint::registry().describe(m, "kernel") : json();
+  std::string id = item.kind + "\n" + item.key.dump();
+  if (m.id != 0) id += "\nmaint " + (md.is_object() && md.contains("started_by") ? md["started_by"].dump() : std::string());
+  /* So is a file or persistence change by someone else, or to someone
+     else's file: the first one must not hide the second (Phase 27h). */
+  if (guarded) {
+    id += "\nuid " + std::to_string(r.uid) + (r.container ? " container" : "");
+    if (extra.contains("owner")) id += "\nowner " + extra["owner"].dump();
+  }
+  if (auto it = alerted_.find(id); it != alerted_.end() && wall_ms - it->second < L::kDedupeMs) return;
+  if (!in_budget(item, r, wall_ms)) return;
   if (alerted_.size() >= L::kMaxDedupe) prune(wall_ms);
   if (alerted_.size() >= L::kMaxDedupe) alerted_.clear();
   alerted_[id] = wall_ms;
@@ -789,10 +825,11 @@ void EdrCollector::deviation(const edr::Item& item, const json& extra, std::uint
   e.fields = item.key;
   e.fields["kind"] = item.kind;
   for (auto it = extra.begin(); it != extra.end(); ++it) e.fields[it.key()] = it.value();
-  e.fields["pid"] = pid;
-  e.fields["uid"] = uid;
-  if (!e.fields.contains("user")) e.fields["user"] = user(uid);
-  json t = tree(pid, wall_ms);
+  e.fields["pid"] = r.pid;
+  e.fields["uid"] = r.uid;
+  if (!e.fields.contains("user")) e.fields["user"] = user(r.uid);
+  if (r.container) e.fields["container"] = true;
+  json t = tree(r.pid, wall_ms);
   if (t.size() > 1) e.fields["ppid"] = t[1]["pid"];
   e.fields["tree"] = std::move(t);
   if (m.id != 0) {
@@ -802,6 +839,8 @@ void EdrCollector::deviation(const edr::Item& item, const json& extra, std::uint
   e.raw = message(item);
   if (item.kind == "persist" && key_text(item.key, "what") == "account" && accounts_dirty_) {
     pending_.push_back(std::move(e));
+  } else if (guarded) {
+    sink.keep_event(std::move(e));
   } else {
     sink.event(std::move(e));
   }

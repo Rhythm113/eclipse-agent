@@ -252,6 +252,18 @@ TEST_CASE("modules: audit records") {
   auto f = parse_audit_fields("arch=c000003e syscall=313 comm=\"insmod\" exe=2F7573722F62696E2F6B6D6F64 key=\"eclipse_mod\"");
   CHECK_EQ(f["comm"], std::string("insmod"));
   CHECK_EQ(f["exe"], std::string("/usr/bin/kmod"));
+  /* Phase 27h: the end of msg is its last quote, and it is not cut at 512. */
+  const std::string cmd(2000, 'a');
+  f = parse_audit_fields("pid=1 msg='cmd=\"" + cmd + "'x\" res=success'");
+  CHECK_EQ(f["msg"], "cmd=\"" + cmd + "'x\" res=success");
+  f = parse_audit_fields("pid=1 subj=snap.x.y (enforce) msg='cmd=\"id\" res=success'");
+  CHECK_EQ(f["msg"], std::string("cmd=\"id\" res=success"));
+  f = parse_audit_fields("msg='open");
+  CHECK_EQ(f["msg"], std::string("open"));
+  f = parse_audit_fields("msg='");
+  CHECK_EQ(f["msg"], std::string());
+  f = parse_audit_fields("name=" + cmd);
+  CHECK_EQ(f["name"].size(), 512u);
   CHECK_EQ(module_syscall(0xC000003E, 313), std::string("finit_module"));
   CHECK_EQ(module_syscall(0xC000003E, 176), std::string("delete_module"));
   CHECK_EQ(module_syscall(0xC000003E, 1), std::string(""));

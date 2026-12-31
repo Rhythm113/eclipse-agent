@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -22,6 +23,7 @@
 #include "collectors/cmdmon.hpp"
 #include "collectors/edr.hpp"
 #include "core/fsutil.hpp"
+#include "core/load.hpp"
 #include "edr/edr.hpp"
 #include "edr_events.h"
 
@@ -287,6 +289,213 @@ TEST_CASE("cmdmon rate limit and suppressed count") {
   if (!sup.empty()) CHECK_EQ(sup[0].fields["count"].get<std::uint64_t>(), 1u);
 }
 
+TEST_CASE("cmdmon tampering commands are told from others") {
+  auto kind = [](const std::string& path, std::vector<std::string> argv) {
+    return std::string(tamper_kind(ex(1, 1, path, std::move(argv))));
+  };
+  CHECK_EQ(kind("/usr/bin/rm", {"rm", "-f", "/root/.bash_history"}), std::string("history"));
+  CHECK_EQ(kind("/usr/bin/ln", {"ln", "-sf", "/dev/null", ".zsh_history"}), std::string("history"));
+  CHECK_EQ(kind("/usr/lib/cargo/bin/coreutils", {"rm", ".bash_history"}), std::string("history"));
+  CHECK_EQ(kind("/usr/bin/rm", {"rm", "notes"}), std::string());
+  CHECK_EQ(kind("/usr/bin/cat", {"cat", ".bash_history"}), std::string());
+  CHECK_EQ(kind("/usr/sbin/auditctl", {"auditctl", "-D"}), std::string("audit"));
+  CHECK_EQ(kind("/usr/sbin/auditctl", {"/usr/sbin/auditctl", "-e", "0"}), std::string("audit"));
+  CHECK_EQ(kind("/usr/sbin/auditctl", {"auditctl", "-e", "1"}), std::string());
+  CHECK_EQ(kind("/usr/sbin/auditctl", {"auditctl", "-e"}), std::string());
+  CHECK_EQ(kind("/usr/sbin/auditctl", {"auditctl", "-l"}), std::string());
+  CHECK_EQ(kind("/usr/bin/systemctl", {"systemctl", "--now", "disable", "auditd"}), std::string("audit"));
+  CHECK_EQ(kind("/usr/bin/systemctl", {"systemctl", "stop", "auditd.service"}), std::string("audit"));
+  CHECK_EQ(kind("/usr/bin/systemctl", {"systemctl", "status", "auditd"}), std::string());
+  CHECK_EQ(kind("/usr/bin/systemctl", {"systemctl", "stop", "nginx"}), std::string());
+  CHECK_EQ(kind("/usr/sbin/service", {"/bin/sh", "/usr/sbin/service", "auditd", "stop"}), std::string("audit"));
+  CHECK_EQ(kind("/usr/bin/rm", {}), std::string());
+}
+
+TEST_CASE("cmdmon a burst of commands does not hide tampering") {
+  load::reset_for_tests();
+  Settings s;
+  s.max_per_minute = 10;
+  auto en = engine(s);
+  Sink sink;
+  std::uint32_t pid = 10000;
+  auto run = [&](const std::string& path, std::vector<std::string> argv, std::uint32_t uid, std::uint32_t auid) {
+    auto e = ex(++pid, 50, path, std::move(argv));
+    e.uid = uid;
+    e.auid = auid;
+    e.ses = auid + 1;
+    en->exec(e, sink);
+    en->exit_status(pid, 0, T0 + 1, sink);
+  };
+  for (int i = 0; i < 50; ++i) run("/usr/bin/true", {"true"}, 1000, 1000);
+  /* Another user's flood of the same kind, one of ids without an account,
+     and one by a daemon that set its login id to root's. */
+  for (int i = 0; i < 50; ++i) run("/usr/bin/rm", {"rm", "x_history"}, 1000, 1000);
+  for (std::uint32_t i = 0; i < 50; ++i) run("/usr/bin/rm", {"rm", "x_history"}, 100000 + i, 100000 + i);
+  for (int i = 0; i < 50; ++i) run("/usr/bin/rm", {"rm", "x_history"}, 1000, 0);
+  CHECK_EQ(of_type(events(sink), "cmd.exec").size(), 10u + kTamperPerMinute * 3u);
+
+  /* Under load ordinary commands are only counted. */
+  load::publish(3, false, "test");
+  run("/usr/bin/rm", {"rm", "/root/.bash_history"}, 0, 0);
+  run("/usr/sbin/auditctl", {"auditctl", "-D"}, 0, 0);
+  auto ev = of_type(events(sink), "cmd.exec");
+  load::reset_for_tests();
+  CHECK_EQ(ev.size(), 2u);
+  if (ev.size() == 2) {
+    CHECK_EQ(ev[0].fields["tamper"].get<std::string>(), std::string("history"));
+    CHECK_EQ(ev[1].fields["tamper"].get<std::string>(), std::string("audit"));
+    CHECK_EQ(ev[0].severity, 7);
+  }
+
+  en->tick(T0 + 60000, sink);
+  auto sup = of_type(events(sink), "cmd.suppressed");
+  CHECK_EQ(sup.size(), 1u);
+  if (!sup.empty()) {
+    CHECK_EQ(sup[0].fields["count"].get<int>(), 130);
+    CHECK_EQ(sup[0].fields["guarded"].get<int>(), 90);
+    CHECK_EQ(sup[0].fields["over"].dump(),
+             std::string("[\"history by alice: 30\",\"history by root as alice: 30\",\"history by unknown users: 30\"]"));
+    CHECK_EQ(sup[0].severity, 6);
+  }
+
+  /* Once a minute, also when only tampering was over. */
+  for (int i = 0; i < 30; ++i) {
+    auto e = ex(++pid, 50, "/usr/bin/rm", {"rm", "x_history"}, T0 + 120000);
+    en->exec(e, sink);
+    en->exit_status(pid, 0, T0 + 120001, sink);
+  }
+  events(sink);
+  en->tick(T0 + 122000, sink);
+  CHECK(of_type(events(sink), "cmd.suppressed").empty());
+  /* The flood goes on: a command of the new minute comes before the tick. */
+  {
+    auto e = ex(++pid, 50, "/usr/bin/true", {"true"}, T0 + 180000);
+    en->exec(e, sink);
+    en->exit_status(pid, 0, T0 + 180000, sink);
+  }
+  en->tick(T0 + 180001, sink);
+  CHECK_EQ(of_type(events(sink), "cmd.suppressed").size(), 1u);
+}
+
+TEST_CASE("cmdmon knows tampering by other names and options") {
+  auto kind = [](const std::string& path, std::vector<std::string> argv) {
+    return std::string(tamper_kind(ex(1, 0, path, std::move(argv))));
+  };
+  const std::string no;
+  CHECK_EQ(kind("/usr/sbin/auditctl", {"auditctl", "-D"}), std::string("audit"));
+  CHECK_EQ(kind("/usr/sbin/auditctl", {"auditctl", "-iD"}), std::string("audit"));
+  CHECK_EQ(kind("/usr/sbin/auditctl", {"auditctl", "-e0"}), std::string("audit"));
+  CHECK_EQ(kind("/usr/sbin/auditctl", {"auditctl", "-e", "1", "-e", "0"}), std::string("audit"));
+  CHECK_EQ(kind("/usr/sbin/auditctl", {"auditctl", "-e"}), no);
+  CHECK_EQ(kind("/usr/sbin/auditctl", {"auditctl", "-w", "/etc", "-k", "-D"}), no);
+  CHECK_EQ(kind("/usr/sbin/auditctl", {"auditctl", "-kD"}), no);
+  CHECK_EQ(kind("/usr/bin/systemctl", {"systemctl", "stop", "audit*"}), std::string("audit"));
+  CHECK_EQ(kind("/usr/bin/systemctl", {"systemctl", "--now", "disable", "auditd.service"}), std::string("audit"));
+  CHECK_EQ(kind("/usr/bin/systemctl", {"systemctl", "stop", "nginx"}), no);
+  CHECK_EQ(kind("/usr/bin/systemctl", {"systemctl", "status", "auditd"}), no);
+  CHECK_EQ(kind("/usr/bin/systemctl", {}), no);
+  CHECK_EQ(kind("/usr/bin/busybox", {"busybox", "rm", "/root/.bash_history"}), std::string("history"));
+  CHECK_EQ(kind("/usr/bin/busybox", {"rm", "/root/.bash_history"}), std::string("history"));
+  CHECK_EQ(kind("/usr/bin/busybox", {"busybox"}), no);
+}
+
+TEST_CASE("cmdmon long sudo commands keep their result") {
+  auto en = engine();
+  Sink sink;
+  std::string cmd = "echo";
+  while (cmd.size() < 4000) cmd += " word" + std::to_string(cmd.size());
+  cmd += " end";
+  std::string hex;
+  for (const char c : cmd) {
+    char b[3];
+    (void)std::snprintf(b, sizeof(b), "%02X", static_cast<unsigned>(static_cast<unsigned char>(c)));
+    hex += b;
+  }
+  auto user_cmd = [&](int pid, const std::string& tail) {
+    en->user_record(1123, "pid=" + std::to_string(pid) + " uid=1000 auid=1000 ses=7 msg='cwd=\"/tmp\" cmd=" + hex + tail + "'",
+                    T0, sink);
+  };
+  auto session = [&](int pid) {
+    en->user_record(1105,
+                    "pid=" + std::to_string(pid) +
+                        " uid=0 auid=1000 ses=7 msg='op=PAM:session_open grantors=pam_unix acct=\"root\" "
+                        "exe=\"/usr/bin/sudo\" hostname=? addr=? terminal=/dev/pts/1 res=success'",
+                    T0 + 10, sink);
+  };
+  const std::string prog = " exe=\"/usr/bin/sudo\" terminal=pts/1";
+  user_cmd(1, prog + " res=success");
+  CHECK(events(sink).empty());
+  session(1);
+  auto ev = events(sink);
+  CHECK_EQ(ev.size(), 1u);
+  if (!ev.empty()) {
+    CHECK_EQ(ev[0].type, std::string("session.elevate"));
+    CHECK_EQ(ev[0].fields["command"].get<std::string>(), cmd);
+  }
+  user_cmd(2, prog + " res=failed");
+  ev = events(sink);
+  CHECK_EQ(ev.size(), 1u);
+  if (!ev.empty()) {
+    CHECK_EQ(ev[0].type, std::string("session.elevate.failure"));
+    CHECK_EQ(ev[0].fields["command"].get<std::string>(), cmd);
+  }
+
+  /* Cut by the kernel, here in the middle of a character: the session
+     record decides, without one it was refused. */
+  user_cmd(3, "4");
+  session(3);
+  ev = events(sink);
+  CHECK_EQ(ev.size(), 1u);
+  if (!ev.empty()) {
+    CHECK_EQ(ev[0].type, std::string("session.elevate"));
+    CHECK_EQ(ev[0].fields["command"].get<std::string>(), cmd);
+  }
+  user_cmd(4, "");
+  CHECK(events(sink).empty());
+  en->tick(T0 + kSudoWaitMs, sink);
+  ev = events(sink);
+  CHECK_EQ(ev.size(), 1u);
+  if (!ev.empty()) {
+    CHECK_EQ(ev[0].type, std::string("session.elevate.failure"));
+    CHECK(ev[0].fields.value("cut", false));
+  }
+
+  /* Cut inside the name of the program, or inside the result. */
+  int pid = 5;
+  for (const char* tail : {" exe=\"/usr/bi", " exe=\"/usr/bin/sudo\" terminal=pts/1 res=succ"}) {
+    user_cmd(pid, tail);
+    CHECK(events(sink).empty());
+    session(pid++);
+    ev = events(sink);
+    CHECK_EQ(ev.size(), 1u);
+    if (!ev.empty()) CHECK_EQ(ev[0].type, std::string("session.elevate"));
+  }
+
+  /* A daemon runs sudo: no login session, the pair still decides. */
+  const std::string none = " auid=4294967295 ses=4294967295 msg='";
+  en->user_record(1123, "pid=9 uid=33" + none + "cwd=\"/tmp\" cmd=" + hex + "'", T0, sink);
+  en->user_record(1105, "pid=9 uid=33" + none + "op=PAM:session_open acct=\"root\" exe=\"/usr/bin/sudo\" res=success'",
+                  T0 + 10, sink);
+  ev = events(sink);
+  CHECK_EQ(ev.size(), 1u);
+  if (!ev.empty()) CHECK_EQ(ev[0].type, std::string("session.elevate"));
+}
+
+TEST_CASE("cmdmon sudo is told under load") {
+  auto en = engine();
+  Sink sink;
+  load::reset_for_tests();
+  load::publish(3, false, "test");
+  for (int i = 0; i < kElevatePerMinute + 10; ++i) {
+    en->user_record(1123, "pid=" + std::to_string(i + 1) +
+                              " uid=1000 auid=1000 ses=7 msg='cwd=\"/\" cmd=\"id\" exe=\"/usr/bin/sudo\" res=failed'",
+                    T0, sink);
+  }
+  auto ev = events(sink);
+  load::reset_for_tests();
+  CHECK_EQ(of_type(ev, "session.elevate.failure").size(), std::size_t{kElevatePerMinute});
+}
+
 TEST_CASE("cmdmon ignored services and disable") {
   Settings s;
   s.ignore_services = {"cron"};
@@ -299,6 +508,11 @@ TEST_CASE("cmdmon ignored services and disable") {
   child.ses = 9;
   en->exec(child, sink);
   CHECK_EQ(en->pending(), 0u);
+  auto wipe = ex(503, 500, "/usr/bin/rm", {"rm", "/root/.bash_history"}, T0, 0, "/bin/sh");
+  wipe.ses = 9;
+  en->exec(wipe, sink);
+  en->exit_status(503, 0, T0 + 5, sink);
+  CHECK_EQ(of_type(events(sink), "cmd.exec").size(), 1u);
 
   s.enabled = false;
   en->configure(s);

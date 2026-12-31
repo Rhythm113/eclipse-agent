@@ -7,6 +7,7 @@
 
 #include "collectors/cmdmon.hpp"
 
+#include <fnmatch.h>
 #include <linux/audit.h>
 #include <unistd.h>
 
@@ -37,6 +38,7 @@ constexpr std::int64_t kForgetMs = 600000;   /* sent as running, process gone */
 constexpr std::int64_t kClosedKeepMs = 60000;
 constexpr std::int64_t kPartMs = 2000;       /* audit event without EOE */
 constexpr std::size_t kMaxArgs = 128;
+constexpr std::size_t kMaxCommandWords = 8192; /* more than an audit record holds */
 constexpr std::size_t kMaxParts = 2048;
 constexpr std::size_t kMaxSudo = 256;
 constexpr std::size_t kMaxShells = 8192;
@@ -150,7 +152,9 @@ bool interactive_args(const std::vector<std::string>& argv) {
   return true;
 }
 
-void emit(Sink& sink, std::int64_t ts, const char* type, int severity, json fields, std::string raw) {
+/* keep: also sent under load, when events of this severity are only counted. */
+void emit(Sink& sink, std::int64_t ts, const char* type, int severity, json fields, std::string raw,
+          bool keep = false) {
   Event e;
   e.ts = ts;
   e.category = kCategory;
@@ -158,7 +162,11 @@ void emit(Sink& sink, std::int64_t ts, const char* type, int severity, json fiel
   e.severity = severity;
   e.fields = std::move(fields);
   e.raw = std::move(raw);
-  sink.event(std::move(e));
+  if (keep) {
+    sink.keep_event(std::move(e));
+  } else {
+    sink.event(std::move(e));
+  }
 }
 
 }
@@ -219,7 +227,7 @@ std::uint64_t CommandControl::generation() const {
 std::vector<std::string> split_command(std::string_view cmd) {
   std::vector<std::string> out;
   std::size_t i = 0;
-  while (i < cmd.size() && out.size() < kMaxArgs) {
+  while (i < cmd.size() && out.size() < kMaxCommandWords) {
     while (i < cmd.size() && cmd[i] == ' ') ++i;
     if (i >= cmd.size()) break;
     auto end = cmd.find(' ', i);
@@ -235,6 +243,64 @@ std::string base_name(std::string_view path) {
   const auto slash = path.rfind('/');
   if (slash != std::string_view::npos) path.remove_prefix(slash + 1);
   return std::string(path);
+}
+
+namespace {
+
+/* auditctl -D or -e 0, also as "-iD" or "-e0" and after another -e. */
+bool stops_audit(const std::vector<std::string>& argv) {
+  for (std::size_t i = 1; i < argv.size(); ++i) {
+    const std::string& a = argv[i];
+    if (a.size() < 2 || a[0] != '-' || a[1] == '-') continue;
+    for (std::size_t j = 1; j < a.size(); ++j) {
+      if (a[j] == 'D') return true;
+      if (std::strchr("CefrbaAdSFmRwWkpq", a[j]) == nullptr) continue;
+      /* An option with a value: the rest, or the next argument. */
+      std::string value = a.substr(j + 1);
+      if (value.empty() && i + 1 < argv.size()) value = argv[++i];
+      if (a[j] == 'e' && value == "0") return true;
+      break;
+    }
+  }
+  return false;
+}
+
+}
+
+std::string_view tamper_kind(const Exec& e) {
+  static const std::set<std::string_view> kRemovers = {"rm", "shred", "ln", "truncate", "unlink", "mv", "cp"};
+  /* The program, and the name it was started by: one file may be many
+     tools (busybox, the Rust coreutils). */
+  const bool busybox = e.argv.size() > 1 && base_name(e.argv[0]) == "busybox";
+  const std::string names[] = {base_name(e.path),
+                               e.argv.empty() ? std::string() : base_name(e.argv[busybox ? 1 : 0])};
+  auto is = [&](std::string_view n) { return names[0] == n || names[1] == n; };
+  auto arg = [&](std::string_view a) {
+    for (std::size_t i = 1; i < e.argv.size(); ++i) {
+      if (e.argv[i] == a) return i;
+    }
+    return std::size_t{0};
+  };
+  if (kRemovers.count(names[0]) || kRemovers.count(names[1])) {
+    for (std::size_t i = 1; i < e.argv.size(); ++i) {
+      if (e.argv[i].find("_history") != std::string::npos) return "history";
+    }
+    return {};
+  }
+  if (is("auditctl")) {
+    if (stops_audit(e.argv)) return "audit";
+    return {};
+  }
+  if (is("systemctl") || is("service")) {
+    /* systemctl takes patterns: stop 'audit*' */
+    const bool unit = std::any_of(e.argv.begin(), e.argv.end(), [](const std::string& a) {
+      return a.size() <= 64 && !a.empty() && a[0] != '-' &&
+             (::fnmatch(a.c_str(), "auditd.service", 0) == 0 || ::fnmatch(a.c_str(), "auditd", 0) == 0);
+    });
+    if (!unit) return {};
+    if (arg("stop") || (is("systemctl") && (arg("disable") || arg("mask") || arg("kill")))) return "audit";
+  }
+  return {};
 }
 
 std::optional<ArchCalls> arch_calls(std::uint32_t arch) {
@@ -311,7 +377,8 @@ void Engine::exec(const Exec& e, Sink& sink) {
       if (p == svc) s.ignored = true;
     }
   }
-  if (s.ignored) return;
+  /* A cron job that removes history or stops the audit is told all the same. */
+  if (s.ignored && tamper_kind(e).empty()) return;
   if (s.tty.empty() && !e.tty.empty()) s.tty = e.tty;
   ++s.commands;
 
@@ -347,28 +414,42 @@ void Engine::exec(const Exec& e, Sink& sink) {
   pending_.emplace(e.pid, std::move(c));
 }
 
-bool Engine::allow(std::int64_t ts) {
+std::string Engine::budget_who(std::uint32_t auid, std::uint32_t uid) const {
+  auto name = [this](std::uint32_t id) { return budget_user(id, user_ ? user_(id) : std::to_string(id)); };
+  std::string who = auid == kNoAuid ? std::string("no login") : name(auid);
+  if (uid != auid) who += " as " + name(uid);
+  return who;
+}
+
+bool Engine::allow(const std::string& tamper, const std::string& who, std::int64_t ts) {
   const std::int64_t m = ts / 60000;
   if (m != minute_) {
     minute_ = m;
     minute_count_ = 0;
   }
-  if (minute_count_ >= s_.max_per_minute) {
+  bool ok = true;
+  if (tamper.empty()) {
+    ok = minute_count_ < s_.max_per_minute;
+    if (ok) ++minute_count_;
+  } else {
+    ok = tamper_.take(tamper + " by " + who, kTamperPerMinute, ts);
+  }
+  if (!ok) {
+    if (suppressed_ == 0) suppressed_from_ = m;
     ++suppressed_;
     ++suppressed_total_;
-    return false;
   }
-  ++minute_count_;
-  return true;
+  return ok;
 }
 
 bool Engine::emit_exec(const Cmd& c, std::optional<int> code, std::optional<int> signal, std::int64_t ts, bool replaced,
                        Sink& sink) {
-  if (!allow(ts)) return false;
   const Exec& e = c.e;
   const std::string who = user_ ? user_(e.auid) : std::to_string(e.auid);
+  const std::string tamper(tamper_kind(e));
+  if (!allow(tamper, tamper.empty() ? std::string() : budget_who(e.auid, e.uid), ts)) return false;
   const std::string as = user_ ? user_(e.euid) : std::to_string(e.euid);
-  const std::string args = printable(edr::mask_args(e.argv), kMaxArgsText);
+  const std::string args = edr::mask_args(e.argv, kMaxArgsText);
   json f = {{"session", session_key(e.ses)},
             {"user", who},
             {"run_as", as},
@@ -386,6 +467,7 @@ bool Engine::emit_exec(const Cmd& c, std::optional<int> code, std::optional<int>
             {"source", e.source},
             {"duration_ms", std::max<std::int64_t>(0, ts - c.start)}};
   if (e.maint.is_object()) f["maint"] = e.maint;
+  if (!tamper.empty()) f["tamper"] = tamper;
   std::string end;
   if (code) {
     f["exit"] = *code;
@@ -405,7 +487,11 @@ bool Engine::emit_exec(const Cmd& c, std::optional<int> code, std::optional<int>
   if (!e.tty.empty()) raw += " " + e.tty;
   if (!e.cwd.empty()) raw += " " + printable(e.cwd, 256);
   raw += "$ " + printable(args, 1024) + " (" + end + ")";
-  emit(sink, c.start, "cmd.exec", e.euid == 0 ? 4 : 3, std::move(f), std::move(raw));
+  if (tamper.empty()) {
+    emit(sink, c.start, "cmd.exec", e.euid == 0 ? 4 : 3, std::move(f), std::move(raw));
+  } else {
+    emit(sink, c.start, "cmd.exec", 7, std::move(f), std::move(raw), true);
+  }
   ++sent_;
   return true;
 }
@@ -456,14 +542,43 @@ void Engine::elevation(const SudoCmd& c, const std::string& target, Sink& sink) 
   std::string tgt = target;
   if (tgt.empty() && (c.via == "sudo" || c.via == "sudo-rs" || c.via == "doas")) tgt = "root";
   const std::string who = c.auid == kNoAuid ? std::string() : (user_ ? user_(c.auid) : std::to_string(c.auid));
-  const std::string command = printable(edr::mask_args(split_command(c.command)), kMaxArgsText);
+  const std::string command = edr::mask_args(split_command(c.command), kMaxArgsText);
   json f = {{"session", session_key(c.ses)}, {"user", who},   {"target", tgt},
             {"via", c.via},                  {"tty", c.tty},  {"cwd", printable(c.cwd, kMaxText)},
             {"command", command}};
   std::string raw = (who.empty() ? std::string("?") : who) + " became " + (tgt.empty() ? "?" : tgt) + " with " + c.via;
   if (!c.tty.empty()) raw += " on " + c.tty;
   if (!command.empty()) raw += ": " + printable(command, 1024);
-  emit(sink, c.ts, "session.elevate", tgt == "root" ? 5 : 4, std::move(f), std::move(raw));
+  emit_elevate(c.ts, "session.elevate", tgt == "root" ? 5 : 4, c.auid, c.uid, std::move(f), std::move(raw), sink);
+}
+
+void Engine::emit_elevate(std::int64_t ts, const char* type, int severity, std::uint32_t auid, std::uint32_t uid,
+                          json fields, std::string raw, Sink& sink) {
+  /* Over the budget the event is sent like any other. */
+  const bool keep = elevate_.take(std::string(type) + " " + budget_who(auid, uid), kElevatePerMinute, ts);
+  if (!keep) (void)elevate_.take_over(0);
+  emit(sink, ts, type, severity, std::move(fields), std::move(raw), keep);
+}
+
+void Engine::refused(const SudoCmd& c, Sink& sink) {
+  const std::string who = c.auid == kNoAuid ? std::string() : (user_ ? user_(c.auid) : std::to_string(c.auid));
+  json f = {{"session", session_key(c.ses)}, {"user", who}, {"via", c.via}, {"tty", c.tty},
+            {"command", edr::mask_args(split_command(c.command), kMaxArgsText)},
+            {"reason", "denied"}};
+  std::string raw = (who.empty() ? std::string("?") : who) + " was not allowed to run a command with " + c.via;
+  if (c.cut) {
+    f["cut"] = true;
+    raw += " (no session followed; the kernel cut the record before its result)";
+  }
+  emit_elevate(c.ts, "session.elevate.failure", 6, c.auid, c.uid, std::move(f), std::move(raw), sink);
+}
+
+void Engine::unpaired(const SudoCmd& c, Sink& sink) {
+  if (c.cut) {
+    refused(c, sink);
+  } else {
+    elevation(c, {}, sink);
+  }
 }
 
 void Engine::user_record(int type, std::string_view rest, std::int64_t ts, Sink& sink) {
@@ -474,9 +589,10 @@ void Engine::user_record(int type, std::string_view rest, std::int64_t ts, Sink&
   const std::string& msg = mi->second;
   const std::uint32_t pid = id_of(f, "pid");
   const std::uint32_t auid = id_of(f, "auid");
+  const std::uint32_t uid = id_of(f, "uid");
   const std::uint32_t ses = id_of(f, "ses");
   const std::string exe = inner(msg, "exe");
-  const std::string b = base_name(exe);
+  std::string b = base_name(exe);
   const std::string res = inner(msg, "res");
   const bool ok = res == "success" || res == "yes";
   const std::string acct = printable(inner(msg, "acct"), 64);
@@ -503,7 +619,9 @@ void Engine::user_record(int type, std::string_view rest, std::int64_t ts, Sink&
   }
 
   if (type == kUserStart) {
-    if (!ok || ses == kNoAuid) return;
+    if (!ok) return;
+    /* A daemon's sudo has no login session: only the pair of its USER_CMD. */
+    if (ses == kNoAuid && !sudo_.count(pid)) return;
     for (const auto& svc : s_.ignore_services) {
       if (b == svc) {
         session(ses, auid, ts).ignored = true;
@@ -519,18 +637,21 @@ void Engine::user_record(int type, std::string_view rest, std::int64_t ts, Sink&
       } else {
         c.ts = ts;
         c.auid = auid;
+        c.uid = uid;
         c.ses = ses;
         c.via = b;
         c.tty = tty;
       }
-      session(ses, auid, ts);
+      if (ses != kNoAuid) session(ses, auid, ts);
       elevation(c, acct, sink);
       return;
     }
+    if (ses == kNoAuid) return;
     if (kElevators.count(b)) {
       SudoCmd c;
       c.ts = ts;
       c.auid = auid;
+      c.uid = uid;
       c.ses = ses;
       c.via = b;
       c.tty = tty;
@@ -570,26 +691,34 @@ void Engine::user_record(int type, std::string_view rest, std::int64_t ts, Sink&
   }
 
   if (type == kUserCmd) {
+    /* The kernel cuts a very long record, and with it the program and the
+       result behind the command. */
+    const bool cut = !ok && res != "failed" && res != "no";
+    std::string_view cmd = audit::raw_field(msg, "cmd");
+    if (cut) {
+      /* Only sudo writes records this long; exe may be cut in its middle. */
+      if (b != "sudo-rs" && b != "doas") b = "sudo";
+      if (cmd.size() % 2 != 0 && audit::is_hex(cmd.substr(0, cmd.size() - 1))) cmd.remove_suffix(1);
+    }
     if (b != "sudo" && b != "sudo-rs" && b != "doas") return;
     SudoCmd c;
     c.ts = ts;
     c.auid = auid;
+    c.uid = uid;
     c.ses = ses;
     c.via = b;
     c.tty = tty;
     c.cwd = inner(msg, "cwd");
-    c.command = inner(msg, "cmd");
-    if (!ok) {
-      json fl = {{"session", session_key(ses)}, {"user", who}, {"via", b}, {"tty", tty},
-                 {"command", printable(edr::mask_args(split_command(c.command)), kMaxArgsText)},
-                 {"reason", "denied"}};
-      emit(sink, ts, "session.elevate.failure", 6, std::move(fl),
-           (who.empty() ? std::string("?") : who) + " was not allowed to run a command with " + b);
+    c.command = audit::decode_value(cmd);
+    c.cut = cut;
+    if (!ok && !cut) {
+      refused(c, sink);
       return;
     }
     if (sudo_.size() >= kMaxSudo) {
-      auto oldest = sudo_.begin();
-      elevation(oldest->second, {}, sink);
+      auto oldest = std::min_element(sudo_.begin(), sudo_.end(),
+                                     [](const auto& x, const auto& y) { return x.second.ts < y.second.ts; });
+      unpaired(oldest->second, sink);
       sudo_.erase(oldest);
     }
     sudo_[pid] = std::move(c);
@@ -601,9 +730,10 @@ void Engine::user_record(int type, std::string_view rest, std::int64_t ts, Sink&
     json fl = {{"session", session_key(ses)}, {"user", who}, {"via", b}, {"tty", tty}, {"account", acct},
                {"reason", "authentication"}};
     if (b == "su" || b == "su-rs") fl["target"] = acct;
-    emit(sink, ts, "session.elevate.failure", 6, std::move(fl),
-         (who.empty() ? std::string("?") : who) + " failed to authenticate to " + b +
-             (acct.empty() ? std::string() : " as " + acct));
+    emit_elevate(ts, "session.elevate.failure", 6, auid, uid, std::move(fl),
+                 (who.empty() ? std::string("?") : who) + " failed to authenticate to " + b +
+                     (acct.empty() ? std::string() : " as " + acct),
+                 sink);
     return;
   }
 }
@@ -625,15 +755,22 @@ void Engine::tick(std::int64_t wall_ms, Sink& sink) {
   }
   for (auto it = sudo_.begin(); it != sudo_.end();) {
     if (wall_ms - it->second.ts >= kSudoWaitMs) {
-      elevation(it->second, {}, sink);
+      unpaired(it->second, sink);
       it = sudo_.erase(it);
     } else {
       ++it;
     }
   }
-  if (suppressed_ > 0 && wall_ms / 60000 != minute_) {
-    emit(sink, wall_ms, "cmd.suppressed", 4, {{"count", suppressed_}, {"limit_per_minute", s_.max_per_minute}},
-         std::to_string(suppressed_) + " commands over the per-minute limit were not reported");
+  if (suppressed_ > 0 && wall_ms / 60000 != suppressed_from_) {
+    json f = {{"count", suppressed_}, {"limit_per_minute", s_.max_per_minute}};
+    std::string raw = std::to_string(suppressed_) + " commands over the per-minute limit were not reported";
+    const std::uint64_t guarded = tamper_.over();
+    if (guarded > 0) {
+      f["guarded"] = guarded;
+      f["over"] = tamper_.take_over();
+      raw += "; " + std::to_string(guarded) + " of them remove shell history or turn audit off";
+    }
+    emit(sink, wall_ms, "cmd.suppressed", guarded > 0 ? 6 : 4, std::move(f), std::move(raw), guarded > 0);
     suppressed_ = 0;
   }
   if (wall_ms - last_prune_ >= 60000) {

@@ -80,6 +80,7 @@ struct Record {
   /* The package manager it runs below (core/maint.hpp), 0 for none. */
   std::uint32_t maint_tool = 0;
   std::uint32_t maint_pid = 0;
+  bool container = false; /* in a pid namespace of its own */
 };
 
 /* Decodes one record; false for a short or unknown one. */
@@ -91,8 +92,8 @@ std::vector<std::string> split_args(const char* buf, std::size_t len);
 /* The command line with secrets replaced by "***": values of password,
    token, secret and key style options (--password X, --password=X, -pX
    for mysql style tools, NAME=VALUE pairs), user:password@ in URLs and
-   bearer tokens. Printable ASCII, at most kMaxArgsText bytes. */
-std::string mask_args(const std::vector<std::string>& argv);
+   bearer tokens. Printable ASCII, at most max bytes. */
+std::string mask_args(const std::vector<std::string>& argv, std::size_t max = kMaxArgsText);
 
 /* Free text (a log message) with the same secrets masked: NAME=VALUE and
    NAME: VALUE pairs with a secret name, --password VALUE, Bearer and

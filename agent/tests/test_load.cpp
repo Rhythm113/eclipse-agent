@@ -417,6 +417,9 @@ TEST_CASE("load: the Sink keeps room for warnings and sheds by level") {
   s.event(ev("edr", "edr.exec", 8));
   st = s.stats();
   CHECK_EQ(st.full_warning, std::uint64_t{1});
+  /* Kept events have places that warnings cannot take. */
+  s.keep_event(ev("edr", "edr.deviation.persist", 7));
+  CHECK_EQ(s.stats().size, collectors::Sink::kMaxEvents + 1);
   drain_events(s);
 
   CHECK_EQ(collectors::Sink::shed_below(0), 0);

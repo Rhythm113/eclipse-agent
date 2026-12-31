@@ -140,6 +140,9 @@ std::map<std::string, std::string> parse_audit_fields(std::string_view s) {
     auto eq = s.find('=', i);
     if (eq == std::string_view::npos) break;
     auto key = s.substr(i, eq - i);
+    /* An AppArmor label holds a space (subj=NAME (enforce) msg='...'): the
+       key is the last word, or the field behind the label would be lost. */
+    if (const auto sp = key.rfind(' '); sp != std::string_view::npos) key.remove_prefix(sp + 1);
     std::size_t j = eq + 1;
     std::string value;
     bool quoted = false;
@@ -150,9 +153,10 @@ std::map<std::string, std::string> parse_audit_fields(std::string_view s) {
       i = end + 1;
       quoted = true;
     } else if (j < s.size() && s[j] == '\'') {
-      /* Nested message (msg='...') is kept as one value. */
-      auto end = s.find('\'', j + 1);
-      if (end == std::string_view::npos) end = s.size();
+      /* Nested message (msg='...') is kept as one value. It is the last
+         field, and a command in it may hold a quote. */
+      auto end = key == "msg" ? s.rfind('\'') : s.find('\'', j + 1);
+      if (end == std::string_view::npos || end <= j) end = s.size();
       value = std::string(s.substr(j + 1, end - j - 1));
       i = end + 1;
       quoted = true;
@@ -162,9 +166,11 @@ std::map<std::string, std::string> parse_audit_fields(std::string_view s) {
       value = std::string(s.substr(j, end - j));
       i = end;
     }
-    if (key.find(' ') != std::string_view::npos || key.empty()) continue;
+    if (key.empty()) continue;
     if (!quoted && kHexFields.count(key) && audit::is_hex(value)) value = audit::hex_decode(value);
-    out[std::string(key)] = printable(value, 512);
+    /* The result of a user record stands at the end of msg (Phase 27h); the
+       kernel cuts the text at 8560 characters. */
+    out[std::string(key)] = printable(value, key == "msg" ? 16384 : 512);
   }
   return out;
 }

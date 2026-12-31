@@ -14,7 +14,9 @@
  *                 the load level is 2 or more (D157); alerts go on;
  *   profile set   an item no profile pattern allows is a deviation:
  *                 edr.deviation.KIND with the process tree, deduplicated
- *                 per item for 10 minutes and capped per minute.
+ *                 per item for 10 minutes and capped per minute. File and
+ *                 persistence changes have a budget per kind and user of
+ *                 their own and are sent under load too (Phase 27h).
  *
  * Phase 27a: the kernel names the package manager a process runs below;
  * deviations and commands carry it as "maint" (core/maint.hpp).
@@ -45,6 +47,7 @@
 
 #include "collectors/cmdmon.hpp"
 #include "collectors/collector.hpp"
+#include "core/budget.hpp"
 #include "core/config.hpp"
 #include "core/maint.hpp"
 #include "edr/dns.hpp"
@@ -120,14 +123,15 @@ class EdrCollector : public Collector {
   const Proc* proc(std::uint32_t pid, std::int64_t wall_ms);
   std::string exec_path(const edr::Record& r) const;
   std::string user(std::uint32_t uid);
+  /* Whether a deviation fits into this minute; counts it when it does not. */
+  bool in_budget(const edr::Item& item, const edr::Record& r, std::int64_t wall_ms);
   /* pid: whose exe to hash when the path is out of reach (D314). */
   std::string sha256_file(const std::string& path, std::uint32_t pid = 0);
   nlohmann::json tree(std::uint32_t pid, std::int64_t wall_ms);
-  void observe(const edr::Item& item, const nlohmann::json& extra, std::uint32_t pid, std::uint32_t uid,
-               const std::string& sample, std::int64_t wall_ms, Sink& sink, const maint::Lineage& m,
-               std::uint64_t count = 1);
-  void deviation(const edr::Item& item, const nlohmann::json& extra, std::uint32_t pid, std::uint32_t uid,
-                 std::int64_t wall_ms, Sink& sink, const maint::Lineage& m);
+  void observe(const edr::Item& item, const nlohmann::json& extra, const edr::Record& r, const std::string& sample,
+               std::int64_t wall_ms, Sink& sink);
+  void deviation(const edr::Item& item, const nlohmann::json& extra, const edr::Record& r, std::int64_t wall_ms,
+                 Sink& sink);
 
   EdrOptions opt_;
   std::shared_ptr<edr::Control> control_;
@@ -151,8 +155,10 @@ class EdrCollector : public Collector {
   std::map<std::uint32_t, std::string> users_;
   std::map<std::string, std::int64_t> alerted_;
   std::int64_t minute_ = 0;
-  int minute_count_ = 0;
+  int minute_count_ = 0;              /* program and network deviations */
+  Budget guarded_;                    /* file and persistence, by kind and user */
   std::uint64_t suppressed_ = 0;      /* over the per-minute cap, since the last report */
+  std::int64_t suppressed_from_ = 0;  /* the minute of the first of them */
   std::uint64_t suppressed_total_ = 0;
   std::uint64_t bad_records_ = 0; /* records an error was thrown for */
   std::int64_t last_prune_ = 0;

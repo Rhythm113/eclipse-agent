@@ -28,6 +28,10 @@
  *   cmd.exit                 the end of a command sent as running
  *   cmd.suppressed           cmd.exec events over the per-minute cap
  *
+ * A command that removes shell history or turns the kernel audit off has
+ * the field tamper, a budget of its own per login user, and is sent under
+ * load too (Phase 27h), so a burst of other commands does not hide it.
+ *
  * The engine runs on the EDR hub lane, the same thread as EdrCollector,
  * so the two share it without locks. Settings (cmd.set) go through
  * CommandControl, which the session thread writes.
@@ -49,6 +53,7 @@
 
 #include "collectors/audit.hpp"
 #include "collectors/collector.hpp"
+#include "core/budget.hpp"
 #include "core/config.hpp"
 
 namespace eclipse::collectors::cmdmon {
@@ -60,6 +65,8 @@ constexpr std::size_t kMaxShownSessions = 64; /* in the inventory */
 constexpr std::int64_t kRunningMs = 5000;   /* still running after this: sent with running: true */
 constexpr std::int64_t kSudoWaitMs = 2000;  /* USER_CMD waits this long for sudo's USER_START */
 constexpr std::int64_t kSessionIdleMs = 24LL * 3600 * 1000;
+constexpr int kTamperPerMinute = 20; /* per kind of tampering and user, see budget_who() */
+constexpr int kElevatePerMinute = 20; /* sudo and su sent under load too, per result and user */
 
 /* The command monitor's settings. cmd.set changes enabled, scope and
    max_per_minute; ignore_services comes from agent.conf only. */
@@ -168,8 +175,9 @@ class Engine {
   };
   struct SudoCmd {
     std::int64_t ts = 0;
-    std::uint32_t auid = kNoAuid, ses = 0;
+    std::uint32_t auid = kNoAuid, uid = kNoAuid, ses = 0;
     std::string via, command, cwd, tty;
+    bool cut = false; /* the kernel cut the record: allowed or not is unknown */
   };
 
   Session& session(std::uint32_t ses, std::uint32_t auid, std::int64_t ts);
@@ -182,8 +190,19 @@ class Engine {
      already sent as running. */
   void finish(Cmd& c, std::optional<int> code, std::optional<int> signal, std::int64_t ts, bool replaced, Sink& sink);
   void ended(std::uint32_t pid, std::optional<int> code, std::optional<int> signal, std::int64_t ts, Sink& sink);
-  bool allow(std::int64_t ts);
+  /* Whether a cmd.exec fits into its minute: with tamper (tamper_kind())
+     into the budget of that kind and user, else into max_per_minute. */
+  bool allow(const std::string& tamper, const std::string& who, std::int64_t ts);
   void elevation(const SudoCmd& c, const std::string& target, Sink& sink);
+  void refused(const SudoCmd& c, Sink& sink);
+  /* session.elevate or .failure: kept under load up to kElevatePerMinute. */
+  void emit_elevate(std::int64_t ts, const char* type, int severity, std::uint32_t auid, std::uint32_t uid,
+                    nlohmann::json fields, std::string raw, Sink& sink);
+  /* Who a budget belongs to: the login user and the user the process runs
+     as. The login id alone does not do: a daemon has none and may set any. */
+  std::string budget_who(std::uint32_t auid, std::uint32_t uid) const;
+  /* A sudo record whose USER_START did not come. */
+  void unpaired(const SudoCmd& c, Sink& sink);
   void prune(std::int64_t now);
 
   std::string boot_;
@@ -198,6 +217,9 @@ class Engine {
   std::map<std::uint32_t, bool> shells_;  /* shell pids: interactive or not */
   std::int64_t minute_ = 0;
   int minute_count_ = 0;
+  Budget tamper_;
+  Budget elevate_;
+  std::int64_t suppressed_from_ = 0; /* the minute of the first suppressed_ */
   std::uint64_t suppressed_ = 0;
   std::uint64_t suppressed_total_ = 0;
   std::uint64_t sent_ = 0;
@@ -209,6 +231,12 @@ std::vector<std::string> split_command(std::string_view cmd);
 
 /* Basename of a path. */
 std::string base_name(std::string_view path);
+
+/* "history": removes, moves or overwrites a shell history file; "audit":
+   deletes the audit rules, turns audit off or stops auditd; else empty.
+   The rules cmd-history-tamper and cmd-audit-tamper match every command
+   named here: one that raises no alert must not use up the budget. */
+std::string_view tamper_kind(const Exec& e);
 
 /* Collects command records from the audit records (EXECVE, SYSCALL, CWD
    of one event, joined by serial) when eBPF is not the source. */

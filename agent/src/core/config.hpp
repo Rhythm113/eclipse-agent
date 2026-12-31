@@ -182,7 +182,7 @@ struct ScriptsOptions {
    these options only bound what the agent does. See docs/EDR.md. */
 struct EdrOptions {
   bool enabled = true;
-  int alerts_per_minute = 60; /* deviation events per minute, the rest are counted */
+  int alerts_per_minute = 60; /* deviation events per minute, the rest are counted; see EdrCollector::in_budget */
 };
 
 /* Phase 16: DNS query logging on the EDR probes. Only the default; the

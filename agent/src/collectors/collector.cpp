@@ -171,8 +171,11 @@ void Sink::summarise_locked(const Event& e) {
 }
 
 void Sink::push_locked(Event e, bool keep) {
-  /* The last kReserve places are for warnings (D159). */
-  const std::size_t room = keep || e.severity >= 6 ? max_events_ : max_events_ - max_events_ / 5;
+  /* The last kReserve places are for warnings (D159). Kept events have a
+     few places more, which warnings cannot take from them (Phase 27h). */
+  const std::size_t room = keep ? max_events_ + max_events_ / 20
+                           : e.severity >= 6 ? max_events_
+                                             : max_events_ - max_events_ / 5;
   if (events_.size() >= room) {
     ++dropped_;
     ++st_.full;

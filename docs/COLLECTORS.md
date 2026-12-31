@@ -92,6 +92,9 @@ from, straight to the network process.
   thinned: every 2nd at level 1, every 4th at level 2, one per series a minute
   at level 3. Events below the minimum severity for the level are dropped:
   0, 3, 6 and 8 for levels 0 to 3.
+- Events that have a budget of their own (file and persistence deviations,
+  commands with `tamper`, elevations) are never dropped for the load, and
+  have 500 event slots more.
 - An inventory section that changes is sent again at most every 30 s.
 
 ### Config and state
@@ -945,9 +948,14 @@ the `commands` collector.
 | `edr.deviation.net` | 5 | a connection or listen not in the profile | same |
 | `edr.deviation.file` | 6 | a write not in the profile | same |
 | `edr.deviation.persist` | 7 | a persistence change not in the profile | same |
-| `edr.suppressed` | 4 | deviations past `alerts_per_minute`, at most once a minute | `count`, `limit_per_minute` |
+| `edr.suppressed` | 4, or 6 with `guarded` | deviations past a limit, at most once a minute | `count`, `limit_per_minute`, and `guarded` and `over` when file or persistence deviations were among them |
 
-- A deviation is reported once per item every 10 min.
+- A deviation is reported once per item every 10 min. For file and persistence
+  the user and the owner of the file belong to the item.
+- `alerts_per_minute` covers exec and net together. File deviations and each
+  `what` of persistence have a budget per user apart from it:
+  `alerts_per_minute` for root, a third of it for others. Changes below a
+  package manager and changes in a container (`container` true) have their own.
 - An account change waits for the new user names (up to 20) so they can be
   named in the event.
 
@@ -1025,14 +1033,19 @@ changes (sudo, su and the like).
 
 | Type | Severity | Fields |
 |---|---|---|
-| `cmd.exec` | 4 when euid is 0, else 3 | `session`, `user`, `run_as`, `uid`, `euid`, `auid`, `pid`, `ppid`, `tty`, `cwd`, `path`, `args`, `parent`, `top`, `source`, `duration_ms`, and one of `exit`, `signal`, `replaced`, `running` |
+| `cmd.exec` | 7 with `tamper`, 4 when euid is 0, else 3 | `session`, `user`, `run_as`, `uid`, `euid`, `auid`, `pid`, `ppid`, `tty`, `cwd`, `path`, `args`, `parent`, `top`, `source`, `duration_ms`, and one of `exit`, `signal`, `replaced`, `running` |
 | `cmd.exit` | 2 | `session`, `pid`, `path`, `duration_ms`, `exit` or `signal` |
 | `session.open` | 5 when the login uid is 0, else 3 | `session`, `user`, `auid`, `tty`, `addr`, `service` |
 | `session.close` | 2 | `session`, `user`, `tty`, `service`, `commands`, `duration_ms` |
 | `session.elevate` | 5 to root, else 4 | `session`, `user`, `target`, `via`, `tty`, `cwd`, `command` |
 | `session.elevate.failure` | 6 | `reason` (`denied` or `authentication`), plus `account` and, for su, `target` |
-| `cmd.suppressed` | 4 | `count`, `limit_per_minute` |
+| `cmd.suppressed` | 4, or 6 with `guarded` | `count`, `limit_per_minute`, and `guarded` and `over` when commands with `tamper` were among them |
 
+- `tamper` is `history` (a shell history file removed, moved or overwritten) or
+  `audit` (audit rules deleted, audit or auditd turned off). Such commands do
+  not count towards `max_per_minute`: each pair of login user and user the
+  command ran as has 20 a minute of each kind. `session.elevate` and
+  `session.elevate.failure` have 20 a minute each for such a pair under load.
 - `cmd.exec` waits up to 5 s for the command to end so it can carry the exit
   status; a longer command is sent with `running: true`.
 - The `raw` text reads like a shell line: who, run-as user, tty, cwd, then the

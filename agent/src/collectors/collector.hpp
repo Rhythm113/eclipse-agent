@@ -74,8 +74,9 @@ class Sink {
   /* Under load, events below shed_below(level) are counted into the
      summary instead (D157); severity 8 and above never are. */
   void event(Event e);
-  /* Never summarised (the guard's own events: load.level, agent.shed,
-     load.summary, memf.mode). */
+  /* Never summarised: the guard's own events (load.level, agent.shed,
+     load.summary, memf.mode) and those with a budget per kind and user
+     (core/budget.hpp). For callers that bound how many they send. */
   void keep_event(Event e);
 
   /* The severity below which events are summarised at a level: 0, 3, 6, 8. */

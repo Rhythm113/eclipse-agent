@@ -60,6 +60,8 @@ struct edr_head {
      its tool id and thread group id, 0 for none. */
   __u32 maint_tool;
   __u32 maint_pid;
+  __u32 container; /* 1: the process is in a pid namespace of its own */
+  __u32 pad;
 };
 
 struct edr_exec {
