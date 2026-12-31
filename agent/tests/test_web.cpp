@@ -578,7 +578,9 @@ TEST_CASE("web-log: follows the access log from its end") {
   StateStore st("");
   WebLogCollector c("php-nginx", cfg, &st);
   Sink sink;
-  const auto now = wall_now_ms();
+  /* The start of the minute: the lines read a second later belong to the
+     same one at any time of day. */
+  const auto now = wall_now_ms() / 60000 * 60000;
   c.tick(now, sink);
   {
     std::ofstream f(log, std::ios::app);

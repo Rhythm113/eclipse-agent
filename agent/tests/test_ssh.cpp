@@ -80,14 +80,15 @@ bool has_event(const std::vector<collectors::Event>& ev, const std::string& type
 }
 
 /* Client side of one emergency login. Returns the libssh auth result;
-   with a shell, runs script and collects output and the exit status. */
+   with a shell, runs script and collects output and the exit status. With
+   late, it reads only once the shell is long gone, and writes before that. */
 struct ClientResult {
   int auth = SSH_AUTH_ERROR;
   std::string output;
   int exit_status = -1;
 };
 
-ClientResult client_login(int fd, const std::string& password, const std::string& script) {
+ClientResult client_login(int fd, const std::string& password, const std::string& script, bool late = false) {
   ClientResult r;
   ssh_session s = ssh_new();
   if (!s) return r;
@@ -106,6 +107,10 @@ ClientResult client_login(int fd, const std::string& password, const std::string
     if (c && ssh_channel_open_session(c) == SSH_OK && ssh_channel_request_pty_size(c, "xterm", 100, 30) == SSH_OK &&
         ssh_channel_request_shell(c) == SSH_OK) {
       ssh_channel_write(c, script.data(), static_cast<std::uint32_t>(script.size()));
+      if (late) {
+        ::usleep(700000);
+        ssh_channel_change_pty_size(c, 90, 20);
+      }
       char buf[4096];
       const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
       while (std::chrono::steady_clock::now() < deadline && !ssh_channel_is_eof(c)) {
@@ -448,6 +453,22 @@ TEST_CASE("ssh: emergency login over a socketpair") {
     CHECK_EQ(e.category, std::string("ssh"));
     CHECK(e.fields.dump().find(pw) == std::string::npos);
   }
+
+  /* A slow client still gets the output and the exit code of a shell that
+     ended before it read anything. */
+  {
+    int sv[2];
+    CHECK(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0);
+    ssh::ShellServer srv(ctx, sv[1], 12);
+    auto r = client_login(sv[0], pw, "echo late-$((40+2))\nexit 5\n", true);
+    CHECK(r.auth == SSH_AUTH_SUCCESS);
+    CHECK(r.output.find("late-42") != std::string::npos);
+    CHECK_EQ(r.exit_status, 5);
+    ::close(sv[0]);
+    for (int i = 0; i < 100 && !srv.done(); ++i) ::usleep(50000);
+    CHECK(srv.done());
+  }
+  drain_events(sink);
 
   /* Lockout: once locked, even the right password is refused. */
   ssh::Lockout strict(1, 900, 900);

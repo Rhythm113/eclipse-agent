@@ -39,6 +39,7 @@ namespace {
 
 constexpr int kAuthTimeoutMs = 60000;
 constexpr int kMaxAuthPerConnection = 3;
+constexpr int kCloseWaitMs = 2000;
 
 std::int64_t mono() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -80,6 +81,7 @@ struct Conn {
   pid_t pid = -1;
   bool pty_eof = false;
   bool pty_added = false;
+  bool peer_closed = false;
   std::int64_t started_ms = 0;
 };
 
@@ -251,6 +253,8 @@ int on_data(ssh_session, ssh_channel, void* data, std::uint32_t len, int, void* 
   return static_cast<int>(len);
 }
 
+void on_channel_close(ssh_session, ssh_channel, void* ud) { static_cast<Conn*>(ud)->peer_closed = true; }
+
 ssh_channel on_channel_open(ssh_session session, void* ud) {
   auto& c = *static_cast<Conn*>(ud);
   if (c.chan != nullptr || !c.authenticated) return nullptr;
@@ -259,6 +263,7 @@ ssh_channel on_channel_open(ssh_session session, void* ud) {
   c.chan_cb = {};
   c.chan_cb.userdata = &c;
   c.chan_cb.channel_data_function = on_data;
+  c.chan_cb.channel_close_function = on_channel_close;
   c.chan_cb.channel_pty_request_function = on_pty_request;
   c.chan_cb.channel_shell_request_function = on_shell_request;
   c.chan_cb.channel_pty_window_change_function = on_window_change;
@@ -545,11 +550,19 @@ out:
     exit_code = end_child(c, reaped, status);
   }
   if (c.pty >= 0) ::close(c.pty);
+  c.pty = -1; /* callbacks still run below */
   if (c.chan) {
     if (ssh_channel_is_open(c.chan)) {
       if (exit_code >= 0) ssh_channel_request_send_exit_status(c.chan, exit_code);
       ssh_channel_send_eof(c.chan);
       ssh_channel_close(c.chan);
+      /* The client answers with its own close once it has read everything.
+         Without the wait a client that writes in between finds the socket
+         closed and loses the last output and the exit status. */
+      const std::int64_t deadline = mono() + kCloseWaitMs;
+      while (event && !c.peer_closed && !stop_.load() && mono() < deadline && ssh_is_connected(session)) {
+        if (ssh_event_dopoll(event, 50) == SSH_ERROR) break;
+      }
     }
   }
   if (event) {

@@ -11,6 +11,7 @@
 
 #include <fcntl.h>
 #include <grp.h>
+#include <pwd.h>
 #include <sched.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
@@ -1189,13 +1190,17 @@ TEST_CASE("edr collector keeps file and persistence changes apart") {
     col.handle(r, t0 + 100, sink);
   };
   auto count = [&] { return of_type(drain(sink).events, "edr.deviation.persist").size(); };
+  /* A bare container image may have no account but root. User 1 is then one
+     of the unknown users and has used up what they share. */
+  const bool own = ::getpwuid(1) != nullptr;
+  const int unknown_over = own ? 17 : 20;
 
   /* Programs, then the changes of others: ids without an account share. */
   for (int i = 0; i < 30; ++i) col.handle(exec_rec("/usr/bin/p" + std::to_string(i), {"p"}), t0 + 10, sink);
   for (int i = 0; i < 20; ++i) change("/var/tmp/s" + std::to_string(i), 1, true);
   CHECK_EQ(count(), 3u);
   for (std::uint32_t i = 0; i < 20; ++i) change("/var/tmp/u" + std::to_string(i), 3000000000u + i, true);
-  CHECK_EQ(count(), 3u);
+  CHECK_EQ(count(), own ? 3u : 0u);
   /* The same user, another kind. */
   change("/home/x/.ssh/authorized_keys", 1);
   CHECK_EQ(count(), 1u);
@@ -1223,9 +1228,9 @@ TEST_CASE("edr collector keeps file and persistence changes apart") {
   auto sup = of_type(drain(sink).events, "edr.suppressed");
   CHECK_EQ(sup.size(), 1u);
   if (!sup.empty()) {
-    CHECK_EQ(sup[0].fields["count"].get<int>(), 21 + 17 + 17 + 11 + 11);
-    CHECK_EQ(sup[0].fields["guarded"].get<int>(), 17 + 17 + 11 + 11);
-    CHECK_EQ(sup[0].fields["over"].size(), 4u);
+    CHECK_EQ(sup[0].fields["count"].get<int>(), 21 + 17 + unknown_over + 11 + 11);
+    CHECK_EQ(sup[0].fields["guarded"].get<int>(), 17 + unknown_over + 11 + 11);
+    CHECK_EQ(sup[0].fields["over"].size(), own ? 4u : 3u);
     CHECK_EQ(sup[0].severity, 6);
   }
 
